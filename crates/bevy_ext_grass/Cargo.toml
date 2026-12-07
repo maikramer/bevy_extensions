@@ -12,9 +12,14 @@ keywords = ["bevy", "grass", "foliage", "rendering", "gamedev"]
 categories = ["game-development", "rendering"]
 
 [features]
-default = ["avian"]
+default = ["avian", "fork"]
 # Ponte de física: colliders avian3d viram interactors da relva.
 avian = ["dep:avian3d", "bevy_grass/avian"]
+# Campos que só o fork tem (`vendor/bevy_grass`): altura com enviesamento e
+# manchas de altura. Ligada por omissão — o jogo e o editor autoram-nos — mas
+# o pacote publicado verifica-se SEM ela, contra o registry (que não tem a
+# API): `cargo publish --dry-run --no-default-features --features avian`.
+fork = []
 
 [dependencies]
 bevy = { workspace = true, features = [
@@ -28,9 +33,12 @@ bevy = { workspace = true, features = [
     "bevy_image",
     "bevy_camera",
 ] }
-# Pin exato: o crate é pré-release (0.20.6) e o glue de render muda entre
-# versões; subir é uma decisão consciente, não um `cargo update`.
-bevy_grass = { version = "=0.20.6", default-features = false }
+# Fork vendored do upstream (`vendor/bevy_grass`, tag v0.20.6; o diff local
+# está no `VAEL_PATCH.md` dessa pasta). Por **path** e não `[patch.crates-io]`:
+# a extensão do Jackdaw compila num shim com workspace próprio, onde um patch
+# da raiz não se aplica, e o editor ligaria o registry contra o fork do jogo.
+# O pin exato fica: o pacote publicado continua a verificar contra o registry.
+bevy_grass = { version = "=0.20.6", path = "../../vendor/bevy_grass", default-features = false }
 avian3d = { version = "0.8", default-features = false, features = [
     "3d",
     "parry-f32",

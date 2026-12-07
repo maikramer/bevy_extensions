@@ -13,4 +13,4 @@ categories = ["game-development"]
 [dependencies]
 # Contrato de cena partilhado pelo jogo e pelo editor: só ECS/reflect/math.
 bevy = { workspace = true, features = ["std"] }
-bevy_flora = "0.47"
+bevy_flora = { version = "0.48", path = "../../vendor/bevy_flora" }

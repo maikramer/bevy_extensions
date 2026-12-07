@@ -22,6 +22,8 @@ use crate::terrain::{FieldPlan, GrassTerrain};
 pub struct GrassBakeConfig {
     /// Metro por texel da heightmap/máscara final.
     pub cell: f32,
+    /// Limite por eixo dos mapas de altura e densidade de um campo.
+    pub max_field_texels: u32,
     /// Metro por texel da grelha estática (regras de sítio + bioma).
     pub static_cell: f32,
     /// Declive máximo (graus) que ainda segura relva.
@@ -40,6 +42,7 @@ impl Default for GrassBakeConfig {
     fn default() -> Self {
         Self {
             cell: 2.0,
+            max_field_texels: 4096,
             static_cell: 4.0,
             max_slope_deg: 38.0,
             slope_soft_deg: 14.0,
@@ -226,7 +229,9 @@ fn bake_field(
 ) -> FieldData {
     {
         let cell_size = config.cell.max(0.25);
-        let texels = plan.texels(cell_size);
+        let texels = plan
+            .texels(cell_size)
+            .min(UVec2::splat(config.max_field_texels.clamp(1, 4096)));
         let w = texels.x as usize;
         let h = texels.y as usize;
         let cell = plan.cell(texels);
@@ -288,8 +293,30 @@ fn bake_field(
                     1.0 - smoothstep(config.altitude_fade_start, config.altitude_fade_end, y);
                 let density = static_density * slope_fade * altitude_fade;
                 let byte = (density * 255.0).round().clamp(0.0, 255.0) as u8;
+                // Canal G (altura): encurta a relva junto a bermas de estradas,
+                // margens, praças pavimentadas, clareiras, encostas íngremes e
+                // alta altitude — acaba com as paredes de relva alta a cortar a
+                // seco na beira do caminho.
+                let sample_d = |ox: f32, oz: f32| -> f32 {
+                    statics
+                        .sample(Vec2::new(world.x + ox, world.y + oz))
+                        .map_or(0.0, |(_, nd)| f32::from(nd) / 255.0)
+                };
+                let c = statics.cell;
+                let cardinal =
+                    (sample_d(c, 0.0) + sample_d(-c, 0.0) + sample_d(0.0, c) + sample_d(0.0, -c))
+                        * 0.25;
+                let diag =
+                    (sample_d(c, c) + sample_d(-c, c) + sample_d(c, -c) + sample_d(-c, -c)) * 0.25;
+                let verge = cardinal * 0.70 + diag * 0.30;
+                let verge_height = 0.42 + 0.58 * verge;
+                let slope_height = 0.48 + 0.52 * slope_fade;
+                let alt_height = 0.44 + 0.56 * altitude_fade;
+                let fringe_height = 0.64 + 0.36 * static_density;
+                let height_scale =
+                    (verge_height * slope_height * alt_height * fringe_height).clamp(0.28, 1.0);
                 mask[idx * 2] = byte;
-                mask[idx * 2 + 1] = 255;
+                mask[idx * 2 + 1] = (height_scale * 255.0).round().clamp(0.0, 255.0) as u8;
                 if byte > 0 {
                     nonzero += 1;
                     sum += f64::from(byte);
@@ -450,5 +477,49 @@ mod tests {
         let statics = bake_static(&terrain, &config);
         let fields = bake_dynamic(&terrain, &config, &[plan], &statics);
         assert!(fields[0].mask.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn road_verge_tapers_grass_height() {
+        struct SplitRoad;
+        impl GrassTerrain for SplitRoad {
+            fn world_size(&self) -> f32 {
+                128.0
+            }
+            fn revision(&self) -> u64 {
+                0
+            }
+            fn height(&self, _x: f32, _z: f32) -> f32 {
+                0.0
+            }
+            fn site(&self, x: f32, _z: f32, _g: f32) -> GrassSite {
+                if x.abs() < 6.0 {
+                    GrassSite::BLOCKED
+                } else {
+                    GrassSite::grass(1.0, GrassBiomeId(0))
+                }
+            }
+        }
+        let terrain = SplitRoad;
+        let config = GrassBakeConfig::default();
+        let plan = FieldPlan {
+            biome: GrassBiomeId(0),
+            center: Vec2::ZERO,
+            yaw: 0.0,
+            size: Vec2::splat(128.0),
+        };
+        let statics = bake_static(&terrain, &config);
+        let fields = bake_dynamic(&terrain, &config, &[plan], &statics);
+        let w = fields[0].texels.x as usize;
+        let mid_z = fields[0].texels.y as usize / 2;
+        // Texel right beside the road (x ≈ +5 m, adjacent to blocked x < 6 m) vs deep meadow (x ≈ +40 m).
+        let verge_x = ((64.0 + 5.0) / 2.0) as usize;
+        let deep_x = ((64.0 + 40.0) / 2.0) as usize;
+        let verge_h = fields[0].mask[(mid_z * w + verge_x) * 2 + 1];
+        let deep_h = fields[0].mask[(mid_z * w + deep_x) * 2 + 1];
+        assert!(
+            verge_h < deep_h && verge_h > 0,
+            "berma deve baixar altura da relva ({verge_h} vs {deep_h})"
+        );
     }
 }

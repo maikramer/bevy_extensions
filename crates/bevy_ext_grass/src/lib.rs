@@ -32,9 +32,9 @@ mod trample;
 
 pub use bake::{FieldData, GrassBakeConfig, StaticMaps, bake_dynamic, bake_static};
 pub use plugin::{
-    GrassBiomeSnow, GrassPlugin, GrassPluginConfig, GrassSettings, GrassSettingsSpecValue,
-    GrassState, GrassStyleRegistry, GrassStyleSpecSet, GrassSystems, GrassTint, grass_snow_tint,
-    maintain_grass, settings_to_bg,
+    GrassBiomeSnow, GrassPlotSnow, GrassPlugin, GrassPluginConfig, GrassSettings,
+    GrassSettingsSpecValue, GrassState, GrassStyleRegistry, GrassStyleSpecSet, GrassSystems,
+    GrassTint, grass_snow_tint, maintain_grass, settings_to_bg,
 };
 pub use specs::{
     GrassPlantSpec, GrassQualitySpec, GrassSettingsSpec, GrassSettingsSpecPlugin, GrassStyleSpec,
@@ -49,8 +49,10 @@ pub use trample::{GrassTrampler, GrassTramplerDisc};
 
 #[cfg(feature = "avian")]
 pub use avian3d;
-/// O renderer por baixo: `bevy_grass` 0.20.6. Re-exportado para o jogo usar
-/// `GrassWind`, `GrassStyle`, `GrassStats`, etc. sem uma dependência paralela.
+/// O renderer por baixo: o fork de `bevy_grass` em `vendor/bevy_grass` (tag
+/// v0.20.6 + melhorias locais; `VAEL_PATCH.md`). Re-exportado para o jogo
+/// usar `GrassWind`, `GrassStyle`, `GrassStats`, etc. sem uma dependência
+/// paralela.
 pub use bevy_grass;
 pub use bevy_grass::{
     GrassBlade, GrassField, GrassFieldOverrides, GrassGround, GrassInteractor,

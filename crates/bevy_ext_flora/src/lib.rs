@@ -6,6 +6,8 @@
 //! `prop-flora` que as estações do mundo usam. [`FloraSettings`] guarda as
 //! distâncias de LOD/impostor e o look frio por altitude.
 
+pub mod climate;
+
 use bevy::prelude::*;
 use bevy_flora::prelude::{TreeParams, TreePreset};
 
@@ -26,11 +28,15 @@ pub struct FloraSpecies {
 
 impl Default for FloraSpecies {
     fn default() -> Self {
+        // Older partial BSN documents omit sinuosity. Keep their authored
+        // branch axes when applying them over this reflection default.
+        let mut params = TreePreset::Oak.params();
+        params.branches.sinuosity = 0.0;
         Self {
             key: String::new(),
             variants: 4,
             cold_look: true,
-            params: TreePreset::Oak.params(),
+            params,
         }
     }
 }
@@ -96,7 +102,11 @@ pub struct FloraSettingsPlugin;
 
 impl Plugin for FloraSettingsPlugin {
     fn build(&self, app: &mut App) {
-        app.register_type::<FloraSpecies>()
+        app.init_resource::<climate::FloraCalendar>()
+            .init_resource::<bevy_flora::FloraSeason>()
+            .register_type::<bevy_flora::CanopySurface>()
+            .add_systems(Update, climate::sync_season)
+            .register_type::<FloraSpecies>()
             .register_type::<FloraSettings>();
     }
 }

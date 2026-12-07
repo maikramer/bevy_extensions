@@ -1,6 +1,9 @@
 # bevy_ext_grass
 
-Relva GPU para Bevy 0.20 sobre [`bevy_grass`](https://crates.io/crates/bevy_grass):
+Relva GPU para Bevy 0.20 sobre o fork de
+[`bevy_grass`](https://github.com/GEMI/bevy-grass) em `vendor/bevy_grass`
+(tag v0.20.6 + melhorias locais de performance/densidade/variedade; ver o
+`VAEL_PATCH.md` dessa pasta):
 o jogo injeta o terreno e o layout, o crate faz o bake das máscaras, os
 estilos por bioma, o vento e o trampling avian3d.
 
@@ -15,6 +18,11 @@ estilos por bioma, o vento e o trampling avian3d.
 - **Estilos autorados**: `GrassSettingsSpec` e `GrassStyleSpec` são
   componentes `Reflect` (`type_path = "bevy_ext_grass"`) prontos para o
   Jackdaw (`extensions/bevy_ext_grass_jackdaw`) e para `world/settings/*.bsn`.
+  A paleta autora tudo o que o renderer tem de variedade: rigidez, torção,
+  dobragem, manchas de cor, pontas secas, talos mortos, tufos, chão à mostra
+  e, com a feature `fork`, o enviesamento da altura e as manchas de relva
+  alta e baixa. Os campos que uma paleta não tem vêm por omissão com os
+  valores de sempre, por isso uma antiga desenha igual.
 - **Bevy**: plugin, `GrassSystems`, sombras do sol, `NoGrass` automático em
   câmaras de render-para-textura, `GrassTint` para o ciclo dia/noite e
   `bevy_grass::GrassWind` re-exportado para o vento do jogo.
@@ -46,6 +54,7 @@ default do crate e o tier `Medium`.
 | Feature | O que liga |
 |---|---|
 | `avian` (default) | trampling por collider avian3d |
+| `fork` (default) | campos que só o fork de `bevy_grass` tem (`vendor/bevy_grass`): `height_bias`, `height_patches`, `height_patch_size` (comprimento) e, nas plantas, `head_shape`, `heart_color`, `heart` (cabeças redondas com miolo) e `head_bulge` (espiga em fuso). **O jogo e a extensão do Jackdaw têm de a ter ligada os dois**, senão os specs têm campos diferentes e o editor descarta-os em silêncio. O pacote publicado verifica-se sem ela (o registry não tem a API): `cargo publish --dry-run --no-default-features --features avian` |
 | `debug`/`GRASS_DEBUG=1` | logs do bake e PGMs das máscaras em `/tmp` |
 
 ## Testes

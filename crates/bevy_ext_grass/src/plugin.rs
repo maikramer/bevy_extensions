@@ -85,6 +85,19 @@ pub struct GrassBiomeSnow {
     pub cover: [f32; 8],
 }
 
+/// Snow measured on authored plots (biome id and world-space centre).
+#[derive(Resource, Default, PartialEq)]
+pub struct GrassPlotSnow(pub Vec<(u16, Vec2, f32)>);
+
+impl GrassPlotSnow {
+    fn cover(&self, biome: u16, center: Vec2, fallback: f32) -> f32 {
+        self.0
+            .iter()
+            .find(|(id, at, _)| *id == biome && at.distance_squared(center) < 0.001)
+            .map_or(fallback, |(_, _, cover)| *cover)
+    }
+}
+
 impl GrassBiomeSnow {
     #[must_use]
     pub fn of(&self, biome: u16) -> f32 {
@@ -153,6 +166,7 @@ struct BakeOutput {
 #[derive(Component)]
 pub struct GrassFieldEntity {
     pub(crate) biome: u16,
+    center: Vec2,
 }
 
 /// Estilos por bioma, sincronizados dos `GrassStyleSpec` da cena.
@@ -240,6 +254,7 @@ impl Plugin for GrassPlugin {
             .init_resource::<GrassState>()
             .init_resource::<GrassTint>()
             .init_resource::<GrassBiomeSnow>()
+            .init_resource::<GrassPlotSnow>()
             .init_resource::<GrassStyleRegistry>()
             .init_resource::<GrassSettingsSpecValue>()
             .init_resource::<GrassStyleSpecSet>()
@@ -513,6 +528,7 @@ fn poll_bake(
     provider: Option<Res<GrassProvider>>,
     settings: Res<GrassSettings>,
     tint: Res<GrassTint>,
+    plot_snow: Res<GrassPlotSnow>,
     biome_snow: Option<Res<GrassBiomeSnow>>,
     mut state: ResMut<GrassState>,
     mut images: ResMut<Assets<Image>>,
@@ -543,12 +559,17 @@ fn poll_bake(
     }
 
     let snow = biome_snow.as_deref().copied().unwrap_or_default();
-    let tint_color = |biome: u16| {
-        let rgb = grass_snow_tint(tint.0, snow.of(biome));
+    let tint_color = |biome: u16, center| {
+        let rgb = grass_snow_tint(tint.0, plot_snow.cover(biome, center, snow.of(biome)));
         Color::linear_rgb(rgb[0], rgb[1], rgb[2])
     };
     let mut assets = Vec::with_capacity(out.fields.len());
     for data in out.fields {
+        // Parcelas ou campos completamente bloqueados (0 texels com densidade)
+        // não precisam de entidade nem entradas na tabela GPU do `bevy_grass`.
+        if !data.mask.chunks_exact(2).any(|pair| pair[0] > 0) {
+            continue;
+        }
         let biome = data.plan.biome.0;
         let style = match registry.styles.get(&biome).cloned() {
             Some(handle) if styles.get(&handle).is_some() => handle,
@@ -566,7 +587,10 @@ fn poll_bake(
                 .with_rotation(Quat::from_rotation_y(data.plan.yaw));
         commands.spawn((
             Name::new(format!("bevy_ext_grass: bioma {biome}")),
-            GrassFieldEntity { biome },
+            GrassFieldEntity {
+                biome,
+                center: data.plan.center,
+            },
             BgGrassField {
                 size: data.plan.size,
                 style: style.clone(),
@@ -577,7 +601,7 @@ fn poll_bake(
                 density_map: Some(mask.clone()),
             },
             GrassFieldOverrides {
-                tint: Some(tint_color(biome)),
+                tint: Some(tint_color(biome, data.plan.center)),
                 wind_scale,
                 ..default()
             },
@@ -604,17 +628,26 @@ fn poll_bake(
 fn apply_field_overrides(
     settings: Res<GrassSettings>,
     tint: Res<GrassTint>,
+    plot_snow: Res<GrassPlotSnow>,
     biome_snow: Option<Res<GrassBiomeSnow>>,
     registry: Res<GrassStyleRegistry>,
     mut fields: Query<(&GrassFieldEntity, &mut GrassFieldOverrides)>,
 ) {
     let snow_changed = biome_snow.as_ref().is_some_and(|snow| snow.is_changed());
-    if !settings.is_changed() && !tint.is_changed() && !registry.is_changed() && !snow_changed {
+    if !settings.is_changed()
+        && !tint.is_changed()
+        && !registry.is_changed()
+        && !plot_snow.is_changed()
+        && !snow_changed
+    {
         return;
     }
     let snow = biome_snow.as_deref().copied().unwrap_or_default();
     for (field, mut overrides) in &mut fields {
-        let rgb = grass_snow_tint(tint.0, snow.of(field.biome));
+        let rgb = grass_snow_tint(
+            tint.0,
+            plot_snow.cover(field.biome, field.center, snow.of(field.biome)),
+        );
         overrides.tint = Some(Color::linear_rgb(rgb[0], rgb[1], rgb[2]));
         overrides.wind_scale = registry.wind_scale(field.biome) * settings.wind_scale;
     }
