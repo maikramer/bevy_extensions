@@ -76,24 +76,12 @@ pub fn pitch_jitter(clip: SfxClip, rng: &mut u32) -> f32 {
     0.92 + ((*rng >> 16) as f32 / u16::MAX as f32) * 0.16
 }
 
-/// Reproduz um clip no bus de SFX com um ganho linear já decidido.
-fn play_sfx(
-    sfx: &AudioChannel<SfxBus>,
-    handles: &SfxHandles,
-    clip: SfxClip,
-    volume: f32,
-    rng: &mut u32,
-) {
-    let Some(handle) = handles.get(clip) else {
-        return;
-    };
-    sfx.play(handle)
-        .with_volume(linear_to_db(volume))
-        .with_playback_rate(pitch_jitter(clip, rng) as f64);
-}
+/// Distância (m) além da qual um [`SfxEvent`] posicional nem arranca.
+pub const ONESHOT_MAX_DIST: f32 = 150.0;
 
 pub fn sfx_player_system(
     mut events: MessageReader<SfxEvent>,
+    mut spatial: crate::audio_space::SpatialPlayback,
     handles: Option<Res<SfxHandles>>,
     ear: Query<&GlobalTransform, With<AudioEar>>,
     listeners: Query<&GlobalTransform, With<Camera3d>>,
@@ -115,7 +103,30 @@ pub fn sfx_player_system(
         // são aplicados pelo kira (crate::music::mixer_sync) — um som a meio
         // responde a mudanças de volume, coisa que o modelo antigo (bus
         // multiplicado no spawn) não fazia.
+        let Some(handle) = handles.get(event.clip) else {
+            continue;
+        };
+        // Um one-shot posicional longe do ouvido não se ouve (−30 dB a
+        // 150 m com a atenuação inversa do Steam Audio) mas custava uma fonte
+        // simulada, HRTF e convolução cada — e um lote deles no mesmo frame.
+        // Os sons de interface (`ui*`) nunca se cortam: a notificação de quest
+        // vem com posição, e no nascer o ouvido ainda está na câmara de
+        // carregamento, longe do herói.
+        if !event.clip.file().starts_with("ui")
+            && let (Some(pos), Some(ear)) = (event.position, ear_position(&ear, &listeners))
+            && ear.translation().distance_squared(pos) > ONESHOT_MAX_DIST * ONESHOT_MAX_DIST
+        {
+            crate::trace::sound("oneshot-culled", event.clip.file(), event.position, "");
+            continue;
+        }
+        if !crate::trace::allowed(event.clip.file()) {
+            continue;
+        }
+        crate::trace::sound("oneshot", event.clip.file(), event.position, "");
+        let mut play = sfx.play(handle);
+        play.with_playback_rate(pitch_jitter(event.clip, &mut rng) as f64);
         let volume = match event.position {
+            Some(pos) if spatial.point(&mut play, pos).is_some() => 1.0,
             Some(pos) => {
                 let distance = ear_position(&ear, &listeners)
                     .map(|cam| cam.translation().distance(pos))
@@ -124,7 +135,7 @@ pub fn sfx_player_system(
             }
             None => 0.6,
         };
-        play_sfx(&sfx, &handles, event.clip, volume, &mut rng);
+        play.with_volume(linear_to_db(volume));
     }
 }
 
@@ -132,6 +143,7 @@ pub fn sfx_player_system(
 /// (trovão, eventos a longa distância): sem a atenuação de 40 m.
 pub fn sfx_loud_player_system(
     mut events: MessageReader<SfxLoudEvent>,
+    mut spatial: crate::audio_space::SpatialPlayback,
     handles: Option<Res<SfxHandles>>,
     mixer: Option<Res<AudioMixerSettings>>,
     sfx: Option<Res<AudioChannel<SfxBus>>>,
@@ -146,13 +158,34 @@ pub fn sfx_loud_player_system(
         return;
     }
     for event in events.read() {
-        play_sfx(
-            &sfx,
-            &handles,
-            event.clip,
-            event.volume.clamp(0.0, 1.0),
-            &mut rng,
+        let Some(handle) = handles.get(event.clip) else {
+            continue;
+        };
+        if !crate::trace::allowed(event.clip.file()) {
+            continue;
+        }
+        crate::trace::sound(
+            "loud",
+            event.clip.file(),
+            event.position,
+            &format!("vol={:.2}", event.volume),
         );
+        let mut play = sfx.play(handle);
+        if let Some(position) = event.position {
+            use crate::audio_space::{DistanceAttenuation, SpatialSource};
+            spatial.attach(
+                &mut play,
+                Transform::from_translation(position),
+                SpatialSource {
+                    distance_attenuation: DistanceAttenuation::Off,
+                    spatial_blend: 0.75,
+                    reflections: true,
+                    ..default()
+                },
+            );
+        }
+        play.with_volume(linear_to_db(event.volume.clamp(0.0, 1.0)))
+            .with_playback_rate(pitch_jitter(event.clip, &mut rng) as f64);
     }
 }
 

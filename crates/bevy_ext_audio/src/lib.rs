@@ -48,6 +48,7 @@ pub mod host;
 pub mod music;
 pub mod names;
 pub mod sfx;
+pub mod trace;
 
 use bevy::prelude::*;
 

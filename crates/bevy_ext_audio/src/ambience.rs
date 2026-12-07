@@ -58,7 +58,7 @@ pub fn setup_water_ambience(
         (false, "world/water_lake.ogg"),
         (true, "world/water_flow.ogg"),
     ] {
-        commands.spawn((
+        let mut entity = commands.spawn((
             WaterAmbienceLoop { river },
             // Água é ambiente: obedece ao `<AudioMixer ambience>`/duck, não ao SFX.
             AmbienceLoop,
@@ -67,6 +67,18 @@ pub fn setup_water_ambience(
                 music: false,
             },
         ));
+        let kind = if river {
+            WaterKind::River
+        } else {
+            WaterKind::Lake
+        };
+        if let Some((_, Some(position))) = water
+            .0
+            .as_ref()
+            .and_then(|water| water.water_sound(kind, Vec2::ZERO))
+        {
+            entity.insert(Transform::from_translation(position));
+        }
     }
 }
 
@@ -75,7 +87,13 @@ pub fn water_ambience_driver(
     time: Res<Time>,
     water: Res<HostWaterBodies>,
     players: Query<&GlobalTransform, With<Player>>,
-    mut loops: Query<(&WaterAmbienceLoop, &LoopInstance, &mut LoopVolume)>,
+    mut loops: Query<(
+        &WaterAmbienceLoop,
+        &LoopInstance,
+        &mut LoopVolume,
+        Option<&crate::music::LoopSource>,
+    )>,
+    mut sources: Query<&mut Transform, With<crate::audio_space::SpatialSource>>,
     mut instances: ResMut<Assets<AudioInstance>>,
 ) {
     // TODO(viber-exit): sem a publicação do `WaterBodies` (host sem terreno)
@@ -90,16 +108,18 @@ pub fn water_ambience_driver(
     let pos = player.translation();
     // [lake, river] — `None` = nenhum corpo desse tipo: sem água não há som.
     let best = [
-        water
-            .min_distance_to_waterline(WaterKind::Lake, pos.x, pos.z)
-            .unwrap_or(f32::MAX),
-        water
-            .min_distance_to_waterline(WaterKind::River, pos.x, pos.z)
-            .unwrap_or(f32::MAX),
+        water.water_sound(WaterKind::Lake, pos.xz()),
+        water.water_sound(WaterKind::River, pos.xz()),
     ];
     let dt = time.delta_secs().clamp(0.0, 0.2);
-    for (tag, instance, mut volume) in &mut loops {
-        let d = if tag.river { best[1] } else { best[0] };
+    for (tag, instance, mut volume, source) in &mut loops {
+        let (d, position) = best[tag.river as usize].unwrap_or((f32::MAX, None));
+        if let (Some(source), Some(position)) = (source, position)
+            && let Ok(mut transform) = sources.get_mut(source.0)
+            && transform.translation != position
+        {
+            transform.translation = position;
+        }
         let falloff = (1.0 - d / WATER_AUDIBLE_RADIUS).clamp(0.0, 1.0);
         // Curva quadrática — perto da água o som cresce depressa. O bus
         // (sfx×master) é do canal kira, não entra aqui.
@@ -159,6 +179,7 @@ pub fn setup_waterfall_ambience(
     }
     for spot in water.waterfall_spots() {
         commands.spawn((
+            Transform::from_xyz(spot.at[0], spot.elevation, spot.at[1]),
             WaterfallLoop {
                 at: Vec2::new(spot.at[0], spot.at[1]),
                 drop: spot.drop,

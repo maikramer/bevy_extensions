@@ -14,6 +14,7 @@
 
 use std::time::Duration;
 
+use crate::audio_space::{DistanceAttenuation, Occlusion, SpatialPlayback, SpatialSource};
 use bevy::camera::Camera3d;
 use bevy::prelude::*;
 use bevy_ext_core::{InteriorSceneConfig, Player};
@@ -371,6 +372,9 @@ pub struct AmbienceLoop;
 #[type_path = "viber::music"]
 pub struct LoopInstance(pub Handle<AudioInstance>);
 
+#[derive(Component)]
+pub struct LoopSource(pub Entity);
+
 /// Volume linear corrente de um loop — cache para o [`fade_step`] (o kira
 /// não lê o volume de volta).
 #[derive(Debug, Component, Default, Reflect)]
@@ -501,13 +505,32 @@ pub fn fade_step(current: f32, target: f32, dt: f32, speed: f32) -> f32 {
 /// os pendentes ficam — os drivers ignoram-nos.
 pub fn audio_loop_starter(
     mut commands: Commands,
-    pending: Query<(Entity, &AudioLoopPending, Option<&AmbienceLoop>), Added<AudioLoopPending>>,
+    pending: Query<
+        (
+            Entity,
+            &AudioLoopPending,
+            Option<&AmbienceLoop>,
+            Option<&Transform>,
+        ),
+        Added<AudioLoopPending>,
+    >,
+    mut spatial: SpatialPlayback,
     server: Res<AssetServer>,
     music: Option<Res<AudioChannel<MusicBus>>>,
     sfx: Option<Res<AudioChannel<SfxBus>>>,
     ambience: Option<Res<AudioChannel<AmbienceBus>>>,
 ) {
-    for (entity, pend, on_ambience) in &pending {
+    for (entity, pend, on_ambience, pose) in &pending {
+        if !crate::trace::allowed(&pend.url) {
+            commands.entity(entity).remove::<AudioLoopPending>();
+            continue;
+        }
+        crate::trace::sound(
+            "native-loop",
+            &pend.url,
+            pose.map(|p| p.translation),
+            if pend.music { "music" } else if on_ambience.is_some() { "ambience" } else { "sfx" },
+        );
         // Os buses são tipos distintos e o trait de playback não é
         // dyn-compatible — o branch repete 2 linhas, mas mantém o resto único.
         let handle = if pend.music {
@@ -523,11 +546,13 @@ pub fn audio_loop_starter(
             let Some(channel) = ambience.as_deref() else {
                 continue;
             };
-            channel
-                .play(server.load(&pend.url))
-                .looped()
-                .with_volume(DB_SILENCE)
-                .handle()
+            let mut play = channel.play(server.load(&pend.url));
+            if let Some(pose) = pose {
+                if let Some(source) = spatial.attach(&mut play, *pose, ambient_source()) {
+                    commands.entity(entity).insert(LoopSource(source));
+                }
+            }
+            play.looped().with_volume(DB_SILENCE).handle()
         } else {
             let Some(channel) = sfx.as_deref() else {
                 continue;
@@ -621,12 +646,21 @@ pub fn mixer_sync(
     }
 }
 
+#[derive(Debug, Reflect)]
+struct PlayingLoop {
+    url: String,
+    handle: Handle<AudioInstance>,
+    ambience: bool,
+    positional: bool,
+    source: Option<Entity>,
+}
+
 #[derive(Debug, Default, Resource, Reflect)]
 #[reflect(Resource)]
 #[type_path = "viber::music"]
 pub struct ScriptLoopPlayback {
-    /// `id → (url, handle, bus de ambiente?)`.
-    live: std::collections::HashMap<String, (String, Handle<AudioInstance>, bool)>,
+    live: std::collections::HashMap<String, PlayingLoop>,
+    stopping: Vec<Handle<AudioInstance>>,
 }
 
 /// Zona automática (sem override de script), em ordem de precedência:
@@ -668,11 +702,13 @@ pub fn music_driver(
     mut instances: ResMut<Assets<AudioInstance>>,
 ) {
     // `iter().next()` e não `single()`: mundos com 0 ou ≥2 players (o
-    // auto-orbit suporta mundo sem player) ficavam para sempre sem BGM.
-    let Some(player) = players.iter().next() else {
-        return;
-    };
-    let pos = player.translation();
+    // auto-orbit suporta mundo sem player) ficavam para sempre sem BGM. Sem
+    // herói (a cena de menu não tem nenhum) a zona vem da cena/combate e a
+    // posição é a origem — sair cedo deixava a layer `menu` a 0 para sempre.
+    let pos = players
+        .iter()
+        .next()
+        .map_or(Vec3::ZERO, GlobalTransform::translation);
     // Uma cena que declara a SUA layer (o menu declara `layer="menu"`) não se
     // guia pela zona de posição do mundo aberto: o acampamento do menu fica a
     // <55 m da origem, o `bgm_zone` dizia "village" e a layer `menu` nunca
@@ -726,10 +762,27 @@ fn resolve_loop_clip(clip: &str, paths: &AudioPaths) -> String {
     }
 }
 
+// Authored ambient falloff is applied on the instance, so simulate only the
+// remaining direct terms. A volume source softens the edge of walls.
+fn ambient_source() -> SpatialSource {
+    SpatialSource {
+        distance_attenuation: DistanceAttenuation::Off,
+        occlusion: Occlusion::Volumetric {
+            radius: 0.8,
+            samples: 6,
+        },
+        reflections: true,
+        ..default()
+    }
+}
+
 /// Mantém os loops pedidos por scripts (pitch, volume, atenuação).
 #[allow(clippy::too_many_arguments)]
 pub fn script_sound_loops(
     loops: Res<ScriptSoundLoops>,
+    profiles: Query<(&crate::audio_space::EmitterProfile, &GlobalTransform)>,
+    mut sources: Query<(&mut SpatialSource, &mut Transform)>,
+    mut spatial: SpatialPlayback,
     mut playback: Local<ScriptLoopPlayback>,
     server: Res<AssetServer>,
     paths: Option<Res<AudioPaths>>,
@@ -749,54 +802,80 @@ pub fn script_sound_loops(
         .cloned()
         .collect();
     for id in stale {
-        if let Some((_, handle, _)) = playback.live.remove(&id)
-            && let Some(mut snd) = instances.get_mut(&handle)
-        {
-            snd.stop(AudioTween::linear(Duration::from_millis(80)));
+        if let Some(old) = playback.live.remove(&id) {
+            playback.stopping.push(old.handle);
         }
     }
     let ear = ear_position(&ear, &listeners).map(|cam| cam.translation());
     for (id, params) in &loops.wanted {
         let url = resolve_loop_clip(&params.clip, &paths);
+        if !crate::trace::allowed(&url) {
+            continue;
+        }
         let restart = match playback.live.get(id) {
-            Some((clip, _, ambience)) => clip != &url || *ambience != params.ambience,
+            Some(old) => {
+                old.url != url
+                    || old.ambience != params.ambience
+                    || old.positional != params.position.is_some()
+            }
             None => true,
         };
+        let profile = params.owner.and_then(|owner| profiles.get(owner).ok());
+        let acoustics = profile.map_or_else(ambient_source, |(p, _)| p.0.clone());
+        let pose = params.position.map(|pos| {
+            Transform::from_translation(pos)
+                .with_rotation(profile.map_or(Quat::IDENTITY, |(_, t)| t.rotation()))
+        });
         if restart {
-            if let Some((_, handle, _)) = playback.live.remove(id)
-                && let Some(mut snd) = instances.get_mut(&handle)
-            {
-                snd.stop(AudioTween::linear(Duration::from_millis(40)));
+            if let Some(old) = playback.live.remove(id) {
+                playback.stopping.push(old.handle);
             }
-            // Vento/chuva/insetos vão pelo bus de AMBIENTE; o resto pelo SFX.
-            let handle = if params.ambience {
-                let Some(ambience_channel) = ambience_channel.as_deref() else {
+            crate::trace::sound(
+                "script-loop",
+                &url,
+                params.position,
+                &format!("id={id} vol={:.2} pitch={:.2} amb={}", params.volume, params.pitch, params.ambience),
+            );
+            let asset = server.load(url.clone());
+            let mut play = if params.ambience {
+                let Some(bus) = ambience_channel.as_deref() else {
                     continue;
                 };
-                ambience_channel
-                    .play(server.load(url.clone()))
-                    .looped()
-                    .with_volume(DB_SILENCE)
-                    .handle()
+                bus.play(asset)
             } else {
-                channel
-                    .play(server.load(url.clone()))
-                    .looped()
-                    .with_volume(DB_SILENCE)
-                    .handle()
+                channel.play(asset)
             };
-            playback
-                .live
-                .insert(id.clone(), (url, handle, params.ambience));
+            let source = pose.and_then(|pose| spatial.attach(&mut play, pose, acoustics.clone()));
+            let handle = play.looped().with_volume(DB_SILENCE).handle();
+            playback.live.insert(
+                id.clone(),
+                PlayingLoop {
+                    url,
+                    handle,
+                    ambience: params.ambience,
+                    positional: params.position.is_some(),
+                    source,
+                },
+            );
         }
-        let Some((_, handle, _)) = playback.live.get(id) else {
+        let Some(live) = playback.live.get(id) else {
             continue;
         };
-        let Some(mut snd) = instances.get_mut(handle) else {
+        let native_falloff =
+            live.source.is_some() && acoustics.distance_attenuation != DistanceAttenuation::Off;
+        if let (Some(entity), Some(pose)) = (live.source, pose)
+            && let Ok((mut source, mut transform)) = sources.get_mut(entity)
+        {
+            source.set_if_neq(acoustics);
+            transform.set_if_neq(pose);
+        }
+        let Some(mut snd) = instances.get_mut(&live.handle) else {
             continue;
         };
         let atten = match (params.position, ear) {
-            (Some(pos), Some(ear)) => (1.0 - pos.distance(ear) / 40.0).clamp(0.0, 1.0),
+            (Some(pos), Some(ear)) if !native_falloff => {
+                (1.0 - pos.distance(ear) / 40.0).clamp(0.0, 1.0)
+            }
             _ => 1.0,
         };
         snd.set_playback_rate(
@@ -808,6 +887,20 @@ pub fn script_sound_loops(
             AudioTween::linear(Duration::from_millis(90)),
         );
     }
+    // A loop may be removed while its clip is still loading. Stop it as soon
+    // as Kira materialises the instance, even if its id has since been reused.
+    playback.stopping.retain(|handle| {
+        if let Some(mut sound) = instances.get_mut(handle) {
+            sound.stop(AudioTween::linear(Duration::from_millis(80)));
+            return false;
+        }
+        matches!(
+            channel.state(handle),
+            bevy_kira_audio::PlaybackState::Queued
+        ) || ambience_channel
+            .as_ref()
+            .is_some_and(|bus| matches!(bus.state(handle), bevy_kira_audio::PlaybackState::Queued))
+    });
 }
 
 #[cfg(test)]

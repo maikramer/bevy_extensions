@@ -98,6 +98,7 @@ pub enum WaterKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WaterfallSpot {
     pub at: [f32; 2],
+    pub elevation: f32,
     pub drop: f32,
 }
 
@@ -111,6 +112,13 @@ pub trait WaterBodies: Send + Sync + 'static {
     /// Menor distância (m, ≥ 0) à linha de água entre os corpos do tipo
     /// `kind`, a partir de `(x, z)`; `None` = nenhum corpo desse tipo.
     fn min_distance_to_waterline(&self, kind: WaterKind, x: f32, z: f32) -> Option<f32>;
+
+    /// Closest point on the audible surface and the horizontal shoreline distance.
+    /// Hosts with only distance data keep their original diffuse loop.
+    fn water_sound(&self, kind: WaterKind, p: Vec2) -> Option<(f32, Option<Vec3>)> {
+        self.min_distance_to_waterline(kind, p.x, p.y)
+            .map(|d| (d, None))
+    }
 
     /// Cachoeiras com loop próprio (`WaterBody.cascades` com `waterfall`
     /// no Viber — uma por queda grande, já com a posição do caldeirão).

@@ -20,7 +20,13 @@ app.insert_resource(AudioPaths::default()); // sfx_dir; the plugin seeds the def
 ## What it contains
 
 - `sfx` — `SfxHandles` preload of every `SfxClip`, playback of
-  `SfxEvent`/`SfxLoudEvent` with pitch jitter and 40 m attenuation.
+  `SfxEvent`/`SfxLoudEvent` with pitch variation and positional playback.
+- `audio_space` integrates Steam Audio through `bevy_audionimbus` on Kira's
+  per-instance effects tracks. Add `audio_space::AudioSpacePlugin` after the
+  Kira plugin to enable binaural rendering, material-dependent transmission,
+  occlusion, air absorption, directivity and convolution reflections. The
+  host supplies static `AcousticMesh` geometry. `SpatialPlayback` attaches
+  a world source to a Kira play command on the caller's existing bus.
 - `ambience` — water/waterfall/rain loops with quadratic distance fades.
 - `music` — typed buses (`MusicBus`/`SfxBus`/`VoiceBus`/`AmbienceBus`),
   `mixer_sync` (sliders reach mid-flight sounds), `AudioDuck` (stacking,
@@ -51,6 +57,6 @@ apps green.
 
 ## Bevy version
 
-Built against Bevy 0.20 with `bevy_kira_audio` 0.27 (`ogg`). The shared types
+Built against Bevy 0.20 with `bevy_kira_audio` 0.27 and `bevy_audionimbus` 0.2. Building requires libclang and the automatically downloaded Steam Audio SDK. Ship its native library alongside standalone executables. The shared types
 (`SfxClip`, `SfxEvent`, `AudioMixerSettings`, …) live in `bevy_ext_core` and
 keep the historical `viber::…` reflection paths.
