@@ -462,6 +462,30 @@ fn physics_substeps() -> u32 {
         .unwrap_or(4)
 }
 
+fn propagate_every_step() -> bool {
+    bevy_ext_core::envs::var_lossy("PHYSICS_PROPAGATE_EVERY_STEP").is_some_and(|v| v.trim() == "1")
+}
+
+/// Passos fixos já corridos neste frame (zera no `First`).
+#[derive(Resource, Default)]
+struct FixedStepsThisFrame(u32);
+
+fn reset_fixed_steps(mut steps: ResMut<FixedStepsThisFrame>) {
+    steps.0 = 0;
+}
+
+/// Só o 1.º passo fixo do frame corre a propagação do avian.
+fn gate_physics_propagation(
+    mut steps: ResMut<FixedStepsThisFrame>,
+    mut config: ResMut<avian3d::physics_transform::PhysicsTransformConfig>,
+) {
+    let first = steps.0 == 0;
+    steps.0 += 1;
+    if config.propagate_before_physics != first {
+        config.propagate_before_physics = first;
+    }
+}
+
 #[derive(Default)]
 pub struct PhysicsPlugin {
     /// Draw collider wireframes (opt-in do anfitrião).
@@ -478,6 +502,17 @@ impl bevy::app::Plugin for PhysicsPlugin {
             // chegam e cortam ~1/3 do solver por passo. `VIBER_PHYSICS_SUBSTEPS`.
             .insert_resource(avian3d::prelude::SubstepCount(physics_substeps()))
             .add_systems(bevy::app::PostUpdate, resolve_pending_colliders);
+        // O avian re-propaga os transforms do mundo inteiro (62k entidades,
+        // ~1,35 ms) antes de CADA passo fixo; a 30 fps são 2–3 passos por
+        // frame. O `PostUpdate` do Bevy já propagou no fim do frame anterior:
+        // basta propagar no 1.º passo de cada frame. Um transform mexido no
+        // `FixedUpdate` de um 2.º passo chega ao avian no frame seguinte.
+        // `VIBER_PHYSICS_PROPAGATE_EVERY_STEP=1` devolve o comportamento do avian.
+        if !propagate_every_step() {
+            app.init_resource::<FixedStepsThisFrame>()
+                .add_systems(bevy::app::First, reset_fixed_steps)
+                .add_systems(FixedFirst, gate_physics_propagation);
+        }
         // O wireframe existe sempre; o `enabled` do `PhysicsGizmos` segue
         // `debug` (jogo: `VIBER_PHYSICS_DEBUG`). O editor liga-o ao vivo via
         // [`ColliderDebugToggle`] sem precisar da env.
@@ -515,8 +550,8 @@ fn init_physics_gizmos(
     config: Res<PhysicsDebugConfig>,
     mut store: Option<ResMut<bevy::gizmos::config::GizmoConfigStore>>,
 ) {
-    if let Some(store) = store.as_mut() {
-        store.config_mut::<PhysicsGizmos>().0.enabled = config.0;
+    if let Some((gizmos, _)) = store.as_mut().and_then(|s| s.get_config_mut::<PhysicsGizmos>()) {
+        gizmos.enabled = config.0;
     }
 }
 
@@ -532,8 +567,10 @@ fn apply_collider_debug_toggle(
     toggle: Option<Res<ColliderDebugToggle>>,
     mut store: Option<ResMut<bevy::gizmos::config::GizmoConfigStore>>,
 ) {
-    if let (Some(toggle), Some(store)) = (toggle.as_ref(), store.as_mut()) {
-        store.config_mut::<PhysicsGizmos>().0.enabled = toggle.0;
+    if let Some(toggle) = toggle
+        && let Some((gizmos, _)) = store.as_mut().and_then(|s| s.get_config_mut::<PhysicsGizmos>())
+    {
+        gizmos.enabled = toggle.0;
     }
 }
 

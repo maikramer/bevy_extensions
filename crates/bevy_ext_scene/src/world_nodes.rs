@@ -1,10 +1,11 @@
-//! Componentes tipados da câmara, do áudio, dos biomas e das cercas.
+//! Componentes tipados da câmara, do áudio, dos biomas, das cercas e das pontes.
 //!
 //! Mesmo contrato do resto do crate: [`AttrSpec`] com ida e volta exata; o
 //! que não volta igual fica no `WorldNode`. A migração é por tag
 //! (`lift_specs`): `at`, `size`, `id` e `radius` também existem noutras tags
 //! e um lift global estragava o mundo. As chaves `fence-*` só existem na
-//! cerca, por isso a [`FenceSpec`] levanta em qualquer tag.
+//! cerca e as `bridge-*` só na ponte, por isso a [`FenceSpec`] e a
+//! [`BridgeSpec`] levantam em qualquer tag.
 
 use bevy::prelude::*;
 
@@ -460,6 +461,233 @@ impl AttrSpec for FenceSpec {
     }
 }
 
+// ------------------------------------------------------------------- ponte
+
+/// Ponte procedural (`bridge-*` num `<Entity>`): a linha e as regras que
+/// geram o tabuleiro (`bevy_ext_footbridge`).
+///
+/// Como a [`FenceSpec`]: `points` é a polilinha em texto cru (`"x z; x z; …"`,
+/// ou `x y z`), local à entidade — as pontas do tabuleiro (três pontos ou
+/// mais são vãos seguidos, com um pilar em cada junta) — e o resto são
+/// sobreposições da predefinição (`BridgeStyle` de
+/// `world/settings/bridges.bsn`): `None` é "o do estilo".
+#[derive(Component, Reflect, Clone, Debug, PartialEq, Default)]
+#[reflect(Component, Default, Debug, Clone)]
+#[type_path = "bevy_ext_scene"]
+pub struct BridgeSpec {
+    /// Chave da predefinição (vazio = a predefinição por omissão).
+    pub style: Option<String>,
+    /// Polilinha `"x z; x z; …"` (texto cru, local à entidade).
+    pub points: String,
+    /// Tipo: `rope` (tabuleiro pendente com cordas) ou `plank` (tabuleiro de
+    /// vigas com guarda-corpos).
+    pub kind: Option<String>,
+    /// Largura do tabuleiro (m).
+    pub width: Option<f32>,
+    /// Flecha do tabuleiro ao meio do vão, como fracção do vão: positivo
+    /// levanta (arco), negativo pende (cordas).
+    pub rise: Option<f32>,
+    /// Altura do tabuleiro sobre o chão nas pontas (m).
+    pub end_lift: Option<f32>,
+    /// Distância máxima entre moirões (ou pilares, se a predefinição os tem).
+    pub spacing: Option<f32>,
+    /// Conjunto de texturas (`oak_hewn`, `sun_bleached`, …).
+    pub material: Option<String>,
+    /// Semente da variação (por omissão deriva do nome).
+    pub seed: Option<u32>,
+    /// Colisor: `rails` (tabuleiro e guarda), `deck` (só o tabuleiro) ou `none`.
+    pub collider: Option<String>,
+    /// Cota das pontas: `terrain` (amostra o chão) ou `points` (a autorada).
+    pub follow: Option<String>,
+}
+
+impl AttrSpec for BridgeSpec {
+    const KEYS: &'static [&'static str] = &[
+        "bridge-style",
+        "bridge-points",
+        "bridge-kind",
+        "bridge-width",
+        "bridge-rise",
+        "bridge-end-lift",
+        "bridge-spacing",
+        "bridge-material",
+        "bridge-seed",
+        "bridge-collider",
+        "bridge-follow",
+    ];
+
+    fn from_attrs(get: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        Some(Self {
+            style: get("bridge-style"),
+            // Sem linha não há ponte: os `bridge-*` ficam no `WorldNode`.
+            points: get("bridge-points")?,
+            kind: get("bridge-kind"),
+            width: opt_num(get, "bridge-width")?,
+            rise: opt_num(get, "bridge-rise")?,
+            end_lift: opt_num(get, "bridge-end-lift")?,
+            spacing: opt_num(get, "bridge-spacing")?,
+            material: get("bridge-material"),
+            seed: opt_uint(get, "bridge-seed")?,
+            collider: get("bridge-collider"),
+            follow: get("bridge-follow"),
+        })
+    }
+
+    fn to_attrs(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for (key, value) in [
+            ("bridge-style", &self.style),
+            ("bridge-kind", &self.kind),
+            ("bridge-material", &self.material),
+            ("bridge-collider", &self.collider),
+            ("bridge-follow", &self.follow),
+        ] {
+            if let Some(value) = value {
+                out.push((key, value.clone()));
+            }
+        }
+        out.push(("bridge-points", self.points.clone()));
+        for (key, value) in [
+            ("bridge-width", self.width),
+            ("bridge-rise", self.rise),
+            ("bridge-end-lift", self.end_lift),
+            ("bridge-spacing", self.spacing),
+        ] {
+            if let Some(value) = value {
+                out.push((key, num(value)));
+            }
+        }
+        if let Some(seed) = self.seed {
+            out.push(("bridge-seed", seed.to_string()));
+        }
+        out
+    }
+}
+
+// ----------------------------------------------------------------- edifício
+
+/// Edifício vivo (`building-*` num `<Entity>`): estado, estilo e regras de
+/// ciclo de vida (`bevy_ext_building`).
+///
+/// Funciona tanto em edifícios de prefab GLB (como as casas de Discórdia) como
+/// em estruturas autoradas à mão: `style` aponta para uma predefinição em
+/// `world/settings/buildings.bsn` (`BuildingProfile`), e cada campo `Option`
+/// sobrepõe apenas o que a instância precisa (trepadeiras a crescer com o
+/// tempo, degradação para ruína, telhado rasgado, fogo, neve).
+#[derive(Component, Reflect, Clone, Debug, PartialEq, Default)]
+#[reflect(Component, Default, Debug, Clone)]
+#[type_path = "bevy_ext_scene"]
+pub struct BuildingSpec {
+    /// Chave da predefinição (vazio = predefinição por omissão ou inferida).
+    pub style: Option<String>,
+    /// Pegada local largura (X) × profundidade (Z) em metros (vazio = inferida das malhas/peças).
+    pub footprint: Option<Vec2>,
+    /// Altura das paredes até ao beiral em metros (vazio = inferida).
+    pub wall_height: Option<f32>,
+    /// Altura da cumeeira acima do beiral em metros (vazio = inferida).
+    pub roof_height: Option<f32>,
+    /// Cobertura inicial de trepadeiras (0..1).
+    pub vines: Option<f32>,
+    /// Ritmo de crescimento das trepadeiras por dia de jogo (0 = parado).
+    pub vine_rate: Option<f32>,
+    /// Estilo das trepadeiras (`ivy`, `moss_vine`, `wisteria`, `thorn`, `withered`).
+    pub vine_style: Option<String>,
+    /// Nível inicial de ruína/degradação (0 = intacto .. 1 = colapsado).
+    pub ruin: Option<f32>,
+    /// Ritmo de envelhecimento/ruína por dia de jogo (0 = mantido).
+    pub decay_rate: Option<f32>,
+    /// Se a estrutura pode pegar fogo (`true`/`false`).
+    pub flammable: Option<bool>,
+    /// Intensidade inicial de fogo (0..1; preparado para incêndios em cena).
+    pub fire: Option<f32>,
+    /// Retenção de neve no telhado (0..1; 1 = acumula normalmente).
+    pub snow_shed: Option<f32>,
+    /// Semente da variação (por omissão deriva do nome/origem).
+    pub seed: Option<u32>,
+}
+
+impl AttrSpec for BuildingSpec {
+    const KEYS: &'static [&'static str] = &[
+        "building-style",
+        "building-footprint",
+        "building-wall-height",
+        "building-roof-height",
+        "building-vines",
+        "building-vine-rate",
+        "building-vine-style",
+        "building-ruin",
+        "building-decay-rate",
+        "building-flammable",
+        "building-fire",
+        "building-snow-shed",
+        "building-seed",
+    ];
+
+    fn from_attrs(get: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        let spec = Self {
+            style: get("building-style"),
+            footprint: match get("building-footprint") {
+                Some(raw) => {
+                    let [w, d] = floats::<2>(&raw)?;
+                    Some(Vec2::new(w, d))
+                }
+                None => None,
+            },
+            wall_height: opt_num(get, "building-wall-height")?,
+            roof_height: opt_num(get, "building-roof-height")?,
+            vines: opt_num(get, "building-vines")?,
+            vine_rate: opt_num(get, "building-vine-rate")?,
+            vine_style: get("building-vine-style"),
+            ruin: opt_num(get, "building-ruin")?,
+            decay_rate: opt_num(get, "building-decay-rate")?,
+            flammable: opt_flag(get, "building-flammable")?,
+            fire: opt_num(get, "building-fire")?,
+            snow_shed: opt_num(get, "building-snow-shed")?,
+            seed: opt_uint(get, "building-seed")?,
+        };
+        if spec == Self::default() {
+            return None;
+        }
+        Some(spec)
+    }
+
+    fn to_attrs(&self) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        for (key, value) in [
+            ("building-style", &self.style),
+            ("building-vine-style", &self.vine_style),
+        ] {
+            if let Some(value) = value {
+                out.push((key, value.clone()));
+            }
+        }
+        if let Some(footprint) = self.footprint {
+            out.push(("building-footprint", vec2_attr(footprint)));
+        }
+        for (key, value) in [
+            ("building-wall-height", self.wall_height),
+            ("building-roof-height", self.roof_height),
+            ("building-vines", self.vines),
+            ("building-vine-rate", self.vine_rate),
+            ("building-ruin", self.ruin),
+            ("building-decay-rate", self.decay_rate),
+            ("building-fire", self.fire),
+            ("building-snow-shed", self.snow_shed),
+        ] {
+            if let Some(value) = value {
+                out.push((key, num(value)));
+            }
+        }
+        if let Some(flammable) = self.flammable {
+            out.push(("building-flammable", if flammable { "1" } else { "0" }.to_string()));
+        }
+        if let Some(seed) = self.seed {
+            out.push(("building-seed", seed.to_string()));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -618,5 +846,83 @@ mod tests {
         assert!(lift::<FenceSpec>(&attrs(&[("fence-style", "wattle")])).is_none());
         // Um valor que o tipo não sabe escrever igual também não levanta.
         assert!(lift::<FenceSpec>(&attrs(&[("fence-points", "0 0"), ("fence-closed", "true")])).is_none());
+    }
+
+    #[test]
+    fn ponte_vao_e_volta() {
+        let input = attrs(&[
+            ("name", "ponte-das-cordas"),
+            ("bridge-points", "-7 0 0; 7 0 0"),
+            ("bridge-style", "rope_plank"),
+            ("bridge-width", "1.2"),
+            ("bridge-rise", "-0.04"),
+            ("bridge-end-lift", "0.1"),
+            ("bridge-spacing", "3"),
+            ("bridge-seed", "7"),
+            ("bridge-collider", "deck"),
+        ]);
+        let (spec, keys) = lift::<BridgeSpec>(&input).unwrap();
+        assert_eq!(keys.len(), 8, "o `name` não é da ponte");
+        assert_eq!(spec.style.as_deref(), Some("rope_plank"));
+        assert_eq!(spec.width, Some(1.2));
+        assert_eq!(spec.rise, Some(-0.04));
+        assert_eq!(spec.end_lift, Some(0.1));
+        assert_eq!(spec.spacing, Some(3.0));
+        assert_eq!(spec.seed, Some(7));
+        assert_eq!(spec.collider.as_deref(), Some("deck"));
+        assert_eq!(spec.kind, None);
+        let back = written(&spec);
+        for (key, value) in &input[1..] {
+            assert!(back.contains(&(key.to_string(), value.to_string())), "falta {key}");
+        }
+        assert_eq!(back.len(), 8);
+    }
+
+    #[test]
+    fn ponte_parcial_so_com_a_linha() {
+        let (spec, keys) = lift::<BridgeSpec>(&attrs(&[("bridge-points", "0 2 0; 0 2 9")])).unwrap();
+        assert_eq!(keys, ["bridge-points"]);
+        assert_eq!(spec.style, None);
+        assert_eq!(written(&spec), attrs(&[("bridge-points", "0 2 0; 0 2 9")]));
+    }
+
+    #[test]
+    fn ponte_sem_linha_nao_levanta() {
+        // Um `bridge-*` órfão fica no `WorldNode`: não há ponte sem linha.
+        assert!(lift::<BridgeSpec>(&attrs(&[("bridge-style", "rope_plank")])).is_none());
+        assert!(lift::<BridgeSpec>(&attrs(&[("bridge-points", "0 0"), ("bridge-width", "largo")])).is_none());
+    }
+
+    #[test]
+    fn edificio_vao_e_volta() {
+        let input = attrs(&[
+            ("name", "casa-abandonada"),
+            ("building-style", "aging_ruin"),
+            ("building-footprint", "6 8"),
+            ("building-wall-height", "3.2"),
+            ("building-roof-height", "2.4"),
+            ("building-vines", "0.35"),
+            ("building-vine-rate", "0.04"),
+            ("building-vine-style", "ivy"),
+            ("building-ruin", "0.2"),
+            ("building-decay-rate", "0.02"),
+            ("building-flammable", "1"),
+            ("building-fire", "0"),
+            ("building-snow-shed", "0.8"),
+            ("building-seed", "42"),
+        ]);
+        let (spec, keys) = lift::<BuildingSpec>(&input).unwrap();
+        assert_eq!(keys.len(), 13);
+        assert_eq!(spec.style.as_deref(), Some("aging_ruin"));
+        assert_eq!(spec.footprint, Some(Vec2::new(6.0, 8.0)));
+        assert_eq!(spec.vines, Some(0.35));
+        assert_eq!(spec.ruin, Some(0.2));
+        assert_eq!(spec.flammable, Some(true));
+        assert_eq!(spec.seed, Some(42));
+        let back = written(&spec);
+        for (key, value) in &input[1..] {
+            assert!(back.contains(&(key.to_string(), value.to_string())), "falta {key}");
+        }
+        assert_eq!(back.len(), 13);
     }
 }

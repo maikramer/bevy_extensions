@@ -43,6 +43,12 @@ fn main() {
   `halt`/`look_at`) e `apply_ai_locomotion`, o ÚNICO consumidor: rampa de
   aceleração, passo no plano XZ, snap do Y ao chão (`GroundQuery`) e yaw
   a `turn_rate`. `viber.move_towards` e a FSM partilham o contrato.
+- **Corpo de quem anda** — `AiBody` (raio, cintura e banda; `HUMAN` por
+  omissão, `with_height` para uma espécie, escala com o transform): o disco
+  é varrido ao longo do passo (pára a 2 cm da primeira superfície na banda e
+  desliza), o que ainda sobrepõe sai ≤ 12 cm por frame com todos os
+  colliders vistos de uma vez, e um corpo no interior de um collider não é
+  expulso — só sai pela face mais próxima quem nasceu dentro duma parede.
 - **FSM simples** — `EnemyCreature` (stats autorais + estado),
   `WanderState`, seeds determinísticas (`enemy_seed`/`wander_target`) e a
   histerese de deaggro (`enemy_next_state`).

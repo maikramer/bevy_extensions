@@ -15,6 +15,7 @@ pub mod load;
 pub mod pose;
 pub mod settings;
 pub mod specs;
+pub mod value;
 #[cfg(feature = "terrain")]
 pub mod terrain;
 

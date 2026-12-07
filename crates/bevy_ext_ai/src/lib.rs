@@ -25,10 +25,10 @@ pub mod senses;
 pub mod vitals;
 
 pub use ai::{
-    AiLocomotion, AiLocomotionSystems, AiMode, AiPlugin, AiServicePlugin, DEAGGRO_HYSTERESIS,
-    EnemyCreature, EnemyState, FACING_MOVE_SPEED, STOP_EPSILON, SimpleAiPlugin, WANDER_ARRIVE_DIST,
-    WANDER_RADIUS, WANDER_RETARGET_SECS, WANDER_SPEED_FRACTION, WanderState, apply_ai_locomotion,
-    enemy_ai, enemy_next_state, enemy_seed, wander_target,
+    AiBody, AiLocomotion, AiLocomotionSystems, AiMode, AiPlugin, AiServicePlugin,
+    DEAGGRO_HYSTERESIS, EnemyCreature, EnemyState, FACING_MOVE_SPEED, STOP_EPSILON, SimpleAiPlugin,
+    WANDER_ARRIVE_DIST, WANDER_RADIUS, WANDER_RETARGET_SECS, WANDER_SPEED_FRACTION, WanderState,
+    apply_ai_locomotion, enemy_ai, enemy_next_state, enemy_seed, wander_target,
 };
 pub use combat::HitReact;
 pub use corpse::{CORPSE_LIFETIME, Corpse};
@@ -58,6 +58,7 @@ mod tests {
     #[test]
     fn reflected_types_keep_the_historical_viber_paths() {
         assert_eq!(AiLocomotion::type_path(), "viber::ai::AiLocomotion");
+        assert_eq!(AiBody::type_path(), "viber::ai::AiBody");
         assert_eq!(EnemyCreature::type_path(), "viber::ai::EnemyCreature");
         assert_eq!(EnemyState::type_path(), "viber::ai::EnemyState");
         assert_eq!(WanderState::type_path(), "viber::ai::WanderState");

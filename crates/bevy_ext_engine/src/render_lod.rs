@@ -249,6 +249,36 @@ pub const DEFAULT_DYNAMIC_CULL: f32 = 160.0;
 #[reflect(Component)]
 pub struct NoShadowSubtree;
 
+/// Raiz que o [`AutoCull`] mediu como pequena demais para projetar sombra
+/// (galhos, seixos, cogumelos). Fica na âncora para sempre: o streaming
+/// (`gltf_residency`) e a escada de LOD trocam a subárvore, e o
+/// [`retag_no_shadow_on_ready`] volta a pô-la sem sombra.
+#[derive(Component, Debug, Default, Reflect)]
+#[reflect(Component)]
+pub struct SmallCaster;
+
+/// Raio envolvente (m) abaixo do qual um adereço não projeta sombra.
+///
+/// O chão tem ~4,6k galhos e seixos (`ground-materials.bsn`); cada um entrava
+/// em todas as vistas de sombra (cascatas do sol, luzes do pool), e a sombra
+/// de um seixo de 20 cm não se lê a 720p. `VIBER_SMALL_SHADOW_RADIUS=0`
+/// devolve a sombra a tudo.
+pub const SMALL_SHADOW_RADIUS: f32 = 0.45;
+
+fn small_shadow_radius() -> f32 {
+    static RADIUS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let read = || {
+        bevy_ext_core::envs::var_lossy("SMALL_SHADOW_RADIUS")
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|r| r.is_finite() && *r >= 0.0)
+            .unwrap_or(SMALL_SHADOW_RADIUS)
+    };
+    if cfg!(test) {
+        return read();
+    }
+    *RADIUS.get_or_init(read)
+}
+
 /// Mesh LOD ladder for one spawned instance.
 ///
 /// The `simple-rpg` worlds already author `lod1-url` / `lod2-url` and the
@@ -411,16 +441,16 @@ impl bevy::app::Plugin for RenderLodPlugin {
 /// the new meshes are tagged before they are ever extracted.
 fn retag_no_shadow_on_ready(
     ready: On<bevy::world_serialization::WorldInstanceReady>,
-    instances: Query<(&MeshLod, Option<&CullDistance>)>,
+    instances: Query<(Option<&MeshLod>, Option<&CullDistance>, Has<SmallCaster>)>,
     mut commands: Commands,
 ) {
-    let Ok((lod, cull)) = instances.get(ready.entity) else {
+    let Ok((lod, cull, small)) = instances.get(ready.entity) else {
         return;
     };
-    if lod.no_shadows {
+    if small || lod.is_some_and(|lod| lod.no_shadows) {
         commands.entity(ready.entity).try_insert(NoShadowSubtree);
     }
-    if cull.is_some() {
+    if lod.is_some() && cull.is_some() {
         commands.entity(ready.entity).remove::<CullRangeApplied>();
     }
 }
@@ -624,10 +654,12 @@ pub fn auto_cull_from_bounds(
         }
         if found && !incomplete {
             report.1 += 1;
-            commands
-                .entity(root)
-                .remove::<AutoCull>()
+            let mut root = commands.entity(root);
+            root.remove::<AutoCull>()
                 .try_insert(CullDistance::new(auto_cull_radius(radius, scale)));
+            if radius < small_shadow_radius() {
+                root.try_insert((SmallCaster, NoShadowSubtree));
+            }
         }
     }
 }

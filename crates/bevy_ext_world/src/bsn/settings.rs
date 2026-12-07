@@ -52,12 +52,9 @@ where
                 );
                 return None;
             };
-            let mut out = T::default();
-            if let Err(err) = out.try_apply(partial.as_ref()) {
-                warn!("definição `{}`: {err} — fica o default", T::type_path());
-                return None;
-            }
-            Some(out)
+            // O valor inteiro que o leitor construiu (as listas vazias e as
+            // mais curtas chegam como foram escritas: `bsn::value`).
+            crate::bsn::value::from_document(partial)
         })
         .collect()
 }
@@ -90,20 +87,26 @@ impl SceneNatives {
         out
     }
 
+    /// Switch the watched document, publishing its values as a new generation.
+    /// A failed read keeps the previous document and its watch list active.
+    pub fn set_world(&mut self, world: &Path) -> anyhow::Result<()> {
+        let (natives, sources) = read_natives(world)?;
+        self.world = world.to_owned();
+        self.natives = natives;
+        self.sources = sources
+            .into_iter()
+            .map(|path| {
+                let modified = mtime(&path);
+                (path, modified)
+            })
+            .collect();
+        self.generation += 1;
+        Ok(())
+    }
+
     fn reload(&mut self) {
-        match read_natives(&self.world) {
-            Ok((natives, sources)) => {
-                self.natives = natives;
-                self.sources = sources
-                    .into_iter()
-                    .map(|path| {
-                        let modified = mtime(&path);
-                        (path, modified)
-                    })
-                    .collect();
-                self.generation += 1;
-            }
-            Err(err) => warn!("definições da cena: {err:#}"),
+        if let Err(err) = self.set_world(&self.world.clone()) {
+            warn!("definições da cena: {err:#}");
         }
     }
 

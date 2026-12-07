@@ -57,7 +57,9 @@ pub const STOP_EPSILON: f32 = 0.02;
 // Contratos movidos ao `bevy_ext_core` (com o consumidor `bevy_ext_nav`, cuja
 // ponte lê e escreve O MESMO componente que o FSM e os scripts produzem); os
 // TypePaths `viber::ai` ficam congelados no core.
-pub use bevy_ext_core::{AiLocomotion, AiLocomotionSystems, EnemyCreature, EnemyState, enemy_next_state};
+pub use bevy_ext_core::{
+    AiLocomotion, AiLocomotionSystems, EnemyCreature, EnemyState, enemy_next_state,
+};
 
 /// Patrol bookkeeping for one wanderer, auto-inserted by [`enemy_ai`].
 #[derive(Debug, Clone, Component, Default, Reflect)]
@@ -161,6 +163,368 @@ fn is_character_descendant(
     false
 }
 
+/// Raio, altura da cintura e meia-banda do corpo humano padrão (m): o corpo de
+/// quem anda sem [`AiBody`]. A altura de referência é a de 1,75 m.
+const AI_BODY_RADIUS: f32 = 0.35;
+const AI_WAIST_HEIGHT: f32 = 0.45;
+const AI_BODY_BAND: f32 = 0.25;
+const AI_BODY_HEIGHT: f32 = 1.75;
+/// Folga entre o corpo e a superfície onde o varrimento pára (m).
+const AI_SKIN: f32 = 0.02;
+/// Correcção máxima, por frame, de um corpo que ainda sobrepõe um collider (m): nunca
+/// um salto — o antigo ramo «dentro» teleportava para a superfície mais próxima.
+const AI_DEPENETRATE_STEP: f32 = 0.12;
+/// Até onde, à frente da sonda junto de uma chapa de trimesh, tem de haver outra
+/// face para ela contar como dentro de uma parede (m): a espessura de uma parede.
+const AI_INSIDE_MAX: f32 = 0.30;
+/// Contactos que um passo resolve (parar e deslizar) e passes da depenetração.
+const AI_SWEEP_CONTACTS: usize = 3;
+const AI_DEPENETRATE_PASSES: usize = 4;
+/// Colliders à mão da cintura que um passo considera.
+const AI_TOUCHING_MAX: usize = 12;
+/// Pontos do aro do corpo que o varrimento lança à frente, além do centro.
+const AI_RIM_SAMPLES: usize = 12;
+
+/// O corpo que [`apply_ai_locomotion`] varre à roda de quem anda: um cilindro
+/// vertical de raio `radius`, sondado à cintura (`waist` acima dos pés), donde
+/// uma superfície bloqueia dentro da banda `band` (acima e abaixo dela). Escala
+/// com o transform da entidade. Sem o componente é o corpo humano padrão.
+///
+/// Quem conhece o corpo de um personagem — uma tabela de espécies, o colisor
+/// gerado com o modelo — insere-o no mesmo passo que o [`AiLocomotion`].
+#[derive(Debug, Clone, Copy, PartialEq, Component, Reflect)]
+#[reflect(Component, Default)]
+#[type_path = "viber::ai"]
+pub struct AiBody {
+    /// Raio do disco, no plano do chão (m).
+    pub radius: f32,
+    /// Altura da sonda acima dos pés (m).
+    pub waist: f32,
+    /// Até onde, acima e abaixo da sonda, uma superfície bloqueia (m).
+    pub band: f32,
+}
+
+impl AiBody {
+    /// O corpo humano padrão.
+    pub const HUMAN: Self = Self {
+        radius: AI_BODY_RADIUS,
+        waist: AI_WAIST_HEIGHT,
+        band: AI_BODY_BAND,
+    };
+
+    /// Um corpo de raio `radius` e `height` de alto: a sonda e a banda do corpo
+    /// humano padrão na proporção da altura — uma lebre de 0,56 m é sondada junto
+    /// ao chão, um urso de 1,15 m a meia perna.
+    pub fn with_height(radius: f32, height: f32) -> Self {
+        let up = (height / AI_BODY_HEIGHT).max(0.0);
+        Self {
+            radius,
+            waist: (AI_WAIST_HEIGHT * up).max(0.06),
+            band: (AI_BODY_BAND * up).max(0.04),
+        }
+    }
+
+    /// O corpo sob a escala do transform: a cria de 0,62 m de uma espécie anda
+    /// com o corpo dela, não com o da mãe.
+    pub fn scaled(mut self, scale: Vec3) -> Self {
+        // Um corpo sem medidas (zero, NaN) é o humano padrão.
+        if !(self.radius.is_finite()
+            && self.waist.is_finite()
+            && self.band.is_finite()
+            && self.radius > 1e-3
+            && self.waist > 1e-3
+            && self.band > 1e-3)
+        {
+            self = Self::HUMAN;
+        }
+        let flat = scale.x.abs().max(scale.z.abs());
+        let up = scale.y.abs();
+        if !flat.is_finite() || !up.is_finite() || flat <= 1e-4 || up <= 1e-4 {
+            return self;
+        }
+        Self {
+            radius: self.radius * flat,
+            waist: self.waist * up,
+            band: self.band * up,
+        }
+    }
+}
+
+impl Default for AiBody {
+    fn default() -> Self {
+        Self::HUMAN
+    }
+}
+
+/// De que lado da superfície a sonda da cintura está.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// À frente da superfície: um corpo afasta-se dela.
+    Outside,
+    /// No interior de uma forma convexa (o casulo de um hull, uma caixa): livre,
+    /// não empurra ninguém. Sai-se por onde se quiser.
+    Within,
+    /// Dentro de uma chapa de trimesh — a espessura de uma parede: sai-se pela
+    /// face mais próxima.
+    WithinSlab,
+}
+
+/// A superfície de um collider na sonda da cintura.
+#[derive(Debug, Clone, Copy)]
+struct Surface {
+    /// Distância horizontal à superfície mais próxima (m).
+    dist: f32,
+    /// Direcção horizontal da superfície para o lado da sonda.
+    side: Vec2,
+    place: Place,
+}
+
+impl Surface {
+    /// O empurrão para um corpo de raio `radius` deixar de sobrepor este
+    /// collider: a direcção e a profundidade. `None` se não bloqueia.
+    fn push(self, radius: f32) -> Option<(Vec2, f32)> {
+        match self.place {
+            Place::Outside => (radius - self.dist > 0.0).then_some((self.side, radius - self.dist)),
+            Place::Within => None,
+            Place::WithinSlab => Some((-self.side, radius + self.dist)),
+        }
+    }
+}
+
+/// Um collider estático à mão da cintura este passo.
+#[derive(Clone, Copy)]
+struct Touch<'w> {
+    collider: &'w avian3d::prelude::Collider,
+    transform: Transform,
+    /// Bit por amostra do corpo (bit 0 = o centro) que nasce DENTRO deste
+    /// collider: o varrimento não a vê, só o empurrão.
+    within: u16,
+}
+
+/// A superfície de `collider` mais próxima da sonda da cintura, se está na
+/// banda do corpo (a `band` acima e abaixo): só ela bloqueia — passa-se por
+/// cima (o balcão de uma banca) e por baixo (o degrau).
+fn probe_surface(
+    collider: &avian3d::prelude::Collider,
+    obs: Transform,
+    probe: Vec3,
+    band: f32,
+) -> Option<Surface> {
+    let (point, within) = collider.project_point(obs.translation, obs.rotation, probe, false);
+    let off = probe - point;
+    if !off.is_finite() || off.y.abs() > band {
+        return None;
+    }
+    let flat = off.xz();
+    let dist = flat.length();
+    // Superfície mesmo por baixo (ou por cima) da sonda: não tem lado, afasta
+    // da origem do collider.
+    let side = if dist > 1e-4 {
+        flat / dist
+    } else {
+        let away = probe.xz() - obs.translation.xz();
+        if away.length_squared() > 1e-8 {
+            away.normalize()
+        } else {
+            Vec2::X
+        }
+    };
+    let place = if collider.shape_scaled().as_trimesh().is_none() {
+        if within {
+            Place::Within
+        } else {
+            Place::Outside
+        }
+    } else {
+        // Numa chapa de trimesh o parry não diz de que lado a sonda está (as
+        // normais dos raios viram-se sempre para a origem). Está dentro de uma
+        // parede quem, a menos de `AI_INSIDE_MAX` da face mais próxima, tem
+        // outra face à frente — a outra face da parede.
+        let in_slab = dist <= AI_INSIDE_MAX
+            && collider
+                .cast_ray(
+                    obs.translation,
+                    obs.rotation,
+                    probe,
+                    Vec3::new(side.x, 0.0, side.y),
+                    AI_INSIDE_MAX,
+                    false,
+                )
+                .is_some();
+        if in_slab {
+            Place::WithinSlab
+        } else {
+            Place::Outside
+        }
+    };
+    Some(Surface { dist, side, place })
+}
+
+/// Se um ponto do corpo nasce dentro de `collider`: no interior de uma forma
+/// convexa, ou numa chapa de trimesh com outra face à frente.
+fn sample_within(collider: &avian3d::prelude::Collider, obs: Transform, at: Vec3) -> bool {
+    if collider.shape_scaled().as_trimesh().is_none() {
+        return collider
+            .project_point(obs.translation, obs.rotation, at, false)
+            .1;
+    }
+    let (point, _) = collider.project_point(obs.translation, obs.rotation, at, false);
+    let off = at - point;
+    let (dist, side) = (off.xz().length(), off.try_normalize());
+    let Some(side) = side else {
+        return false;
+    };
+    dist <= AI_INSIDE_MAX
+        && collider
+            .cast_ray(
+                obs.translation,
+                obs.rotation,
+                at,
+                Vec3::new(side.x, 0.0, side.y),
+                AI_INSIDE_MAX,
+                false,
+            )
+            .is_some()
+}
+
+/// O centro do corpo e o seu aro: os pontos que o varrimento lança à frente.
+fn body_samples(radius: f32) -> [Vec2; AI_RIM_SAMPLES + 1] {
+    let mut out = [Vec2::ZERO; AI_RIM_SAMPLES + 1];
+    for (k, slot) in out.iter_mut().enumerate().skip(1) {
+        *slot = Vec2::from_angle((k - 1) as f32 * std::f32::consts::TAU / AI_RIM_SAMPLES as f32)
+            * radius;
+    }
+    out
+}
+
+/// O primeiro contacto do disco do corpo (raio `radius`, à altura `y`) lançado
+/// de `from` segundo `dir` por `len` metros: a distância até parar e a normal
+/// da superfície. As amostras param a [`AI_SKIN`] dela.
+///
+/// Uma amostra que nasce dentro do collider não o vê: sai-se de onde se
+/// está, não se é travado à saída. Só o empurrão trata dessa sobreposição.
+fn sweep(
+    touching: &[Option<Touch>; AI_TOUCHING_MAX],
+    from: Vec2,
+    y: f32,
+    radius: f32,
+    dir: Vec2,
+    len: f32,
+) -> Option<(f32, Vec2)> {
+    let dir3 = Vec3::new(dir.x, 0.0, dir.y);
+    let max_toi = len + AI_SKIN;
+    let samples = body_samples(radius);
+    let mut best: Option<(f32, Vec2)> = None;
+    for touch in touching.iter().flatten() {
+        let t = &touch.transform;
+        for (k, sample) in samples.iter().enumerate() {
+            if touch.within >> k & 1 == 1 {
+                continue;
+            }
+            let origin = Vec3::new(from.x + sample.x, y, from.y + sample.y);
+            let Some((toi, normal)) =
+                touch
+                    .collider
+                    .cast_ray(t.translation, t.rotation, origin, dir3, max_toi, false)
+            else {
+                continue;
+            };
+            let travel = (toi - AI_SKIN).max(0.0);
+            if travel >= best.map_or(f32::INFINITY, |hit| hit.0) {
+                continue;
+            }
+            // Piso ou teto a cortar o passo: não bloqueia o avanço.
+            let flat = normal.xz();
+            if flat.length_squared() > 1e-8 {
+                best = Some((travel, flat.normalize()));
+            }
+        }
+    }
+    best
+}
+
+/// Lado de uma célula do [`ObstacleGrid`] (m).
+const OBSTACLE_CELL: f32 = 32.0;
+
+/// Colliders estáticos por célula de [`OBSTACLE_CELL`], montada no máximo uma
+/// vez por frame e só se alguém der um passo.
+///
+/// Cada personagem que andava percorria TODOS os colliders do mundo (milhares)
+/// e subia a hierarquia de cada um antes do teste de distância: ~2,8 ms por
+/// frame com a vila cheia (2026-12-05). A grelha dá os candidatos da caixa de
+/// `16 m + alcance` à roda do passo; os testes por collider são os mesmos.
+#[derive(Default)]
+pub struct ObstacleGrid {
+    cells: bevy::platform::collections::HashMap<(i32, i32), Vec<Entity>>,
+    built: bool,
+    scratch: Vec<Entity>,
+}
+
+impl ObstacleGrid {
+    fn key(x: f32, z: f32) -> (i32, i32) {
+        (
+            (x / OBSTACLE_CELL).floor() as i32,
+            (z / OBSTACLE_CELL).floor() as i32,
+        )
+    }
+
+    fn reset(&mut self) {
+        if self.built {
+            for cell in self.cells.values_mut() {
+                cell.clear();
+            }
+            self.built = false;
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn build_once<F: bevy::ecs::query::QueryFilter>(
+        &mut self,
+        obstacles: &Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &avian3d::prelude::Collider,
+                Option<&avian3d::prelude::RigidBody>,
+            ),
+            F,
+        >,
+    ) {
+        if self.built {
+            return;
+        }
+        self.built = true;
+        for (entity, global, _, rb) in obstacles {
+            if matches!(
+                rb,
+                Some(avian3d::prelude::RigidBody::Dynamic | avian3d::prelude::RigidBody::Kinematic)
+            ) {
+                continue;
+            }
+            let at = global.translation();
+            if !at.is_finite() {
+                continue;
+            }
+            self.cells.entry(Self::key(at.x, at.z)).or_default().push(entity);
+        }
+    }
+
+    /// Candidatos cujo centro pode estar a `half` (m) de `at` em X e Z.
+    fn near(&mut self, at: Vec2, half: f32) -> &[Entity] {
+        self.scratch.clear();
+        let (x0, z0) = Self::key(at.x - half, at.y - half);
+        let (x1, z1) = Self::key(at.x + half, at.y + half);
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if let Some(cell) = self.cells.get(&(x, z)) {
+                    self.scratch.extend_from_slice(cell);
+                }
+            }
+        }
+        &self.scratch
+    }
+}
+
 /// The single consumer of [`AiLocomotion`]: ramps velocity, steps the
 /// transform, snaps Y to the carved surface and turns the yaw.
 ///
@@ -168,7 +532,7 @@ fn is_character_descendant(
 /// in `Update` (the FSM, the Luau command queue) has already had its say and
 /// the movement lands in the same frame's `GlobalTransform`.
 ///
-/// Three things it does that the old direct-write path did not:
+/// Four things it does that the old direct-write path did not:
 ///
 /// * **Acceleration.** Velocity chases the desire at `profile.accel` instead of
 ///   jumping to it. The animation driver measures displacement through a
@@ -180,6 +544,15 @@ fn is_character_descendant(
 /// * **Facing follows motion.** Above [`FACING_MOVE_SPEED`] the body points
 ///   along its own velocity; an explicit look-at only wins when the character
 ///   is effectively stopped.
+/// * **The body sweeps before it steps.** The disc of the character's [`AiBody`]
+///   (radius at the waist) is cast along the step: it stops a skin's width
+///   before the first surface in its band and slides along it, so it never
+///   enters a wall. What still overlaps — a body that started inside, an
+///   obstacle thinner than the rim samples — is nudged out a little per frame,
+///   all colliders at once. The old path projected the centre out of one
+///   collider after another and teleported to the nearest surface when inside:
+///   between a wall and a post the two pushes fought every other frame (the
+///   body vibrated), and a body that began inside a shell was flung metres away.
 #[allow(clippy::type_complexity)]
 pub fn apply_ai_locomotion(
     time: Res<Time>,
@@ -210,20 +583,22 @@ pub fn apply_ai_locomotion(
             &GlobalTransform,
             &mut AiLocomotion,
             Option<&LocomotionProfile>,
+            Option<&AiBody>,
         ),
         Without<Corpse>,
     >,
+    mut grid: Local<ObstacleGrid>,
 ) {
-    const AI_BODY_RADIUS: f32 = 0.35;
-    const AI_WAIST_HEIGHT: f32 = 0.45;
     let dt = time.delta_secs();
     if dt <= 0.0 {
         return;
     }
     let source = ground.as_deref().and_then(Ground::get);
     let world_limit = source.and_then(|source| source.world_radius());
-    for (mover_entity, mut transform, global, mut loco, profile) in &mut movers {
+    grid.reset();
+    for (mover_entity, mut transform, global, mut loco, profile, body) in &mut movers {
         let profile = profile.copied().unwrap_or_default();
+        let body = AiBody::scaled(body.copied().unwrap_or_default(), global.scale());
         // O passo e o terreno são MUNDO; o `Transform` é LOCAL. `offset` é o
         // que o pai acrescenta — um NPC dentro do grupo `city` tem local y=0 e
         // world y≈38,7. Grupos de cena são translações puras; com um pai
@@ -246,9 +621,21 @@ pub fn apply_ai_locomotion(
         let step = loco.velocity * dt;
         if step.length_squared() > 1e-12 {
             let world = transform.translation + offset;
-            let mut x = world.x + step.x;
-            let mut z = world.z + step.y;
-            for (obs_entity, obs_global, collider, rb) in &obstacles {
+            let from = world.xz();
+            let end = from + step;
+            let reach = body.radius + 2.0 * step.length() + AI_SKIN;
+            let waist = world.y + body.waist;
+            // O que toca a banda da cintura, do início ao fim do passo. Cada
+            // collider entra UMA vez e todos são vistos juntos: resolvidos um
+            // depois do outro, uma parede e um poste com as zonas de 0,35 m a
+            // sobrepor-se passavam o corpo de um para o outro a todos os frames.
+            let mut touching: [Option<Touch>; AI_TOUCHING_MAX] = [const { None }; AI_TOUCHING_MAX];
+            let mut count = 0;
+            grid.build_once(&obstacles);
+            for &obs_entity in grid.near(end, 16.0 + reach) {
+                let Ok((obs_entity, obs_global, collider, rb)) = obstacles.get(obs_entity) else {
+                    continue;
+                };
                 // Corpos dinâmicos/cinemáticos (ex.: membros `PuppetBody` ou
                 // props empurráveis) não são paredes estáticas — empurrar um
                 // NPC 0,7 m/frame a partir deles gera colisões violentas.
@@ -269,41 +656,101 @@ pub fn apply_ai_locomotion(
                     continue;
                 }
                 let obs = obs_global.compute_transform();
-                if (obs.translation.x - x).abs() > 16.0
-                    || (obs.translation.z - z).abs() > 16.0
+                if (obs.translation.x - end.x).abs() > 16.0 + reach
+                    || (obs.translation.z - end.y).abs() > 16.0 + reach
                     || (obs.translation.y - world.y).abs() > 16.0
                 {
                     continue;
                 }
-                let probe = Vec3::new(x, world.y + AI_WAIST_HEIGHT, z);
-                let (surface_pt, is_inside) =
-                    collider.project_point(obs.translation, obs.rotation, probe, false);
-                if !is_inside && (surface_pt.y - probe.y).abs() > 0.25 {
-                    continue;
+                let at = |pos: Vec2| Vec3::new(pos.x, waist, pos.y);
+                // Uma sonda chega ao fim do passo a tocar no que, no início, está
+                // a menos de um passo do alcance: o resto fica por uma só sondagem.
+                let start = probe_surface(collider, obs, at(from), body.band);
+                let may_touch = start.is_none_or(|surface| surface.dist < reach + step.length());
+                let touch = start.filter(|surface| surface.dist < reach).or_else(|| {
+                    may_touch
+                        .then(|| probe_surface(collider, obs, at(end), body.band))
+                        .flatten()
+                        .filter(|surface| surface.dist < reach)
+                });
+                if let Some(surface) = touch
+                    && count < AI_TOUCHING_MAX
+                {
+                    // As amostras que nascem dentro não são varridas: quem está
+                    // dentro de um collider sai dele, não é travado na saída.
+                    let mut within = 0_u16;
+                    if surface.place != Place::Outside
+                        || collider.shape_scaled().as_trimesh().is_some()
+                    {
+                        for (k, sample) in body_samples(body.radius).iter().enumerate() {
+                            let origin = Vec3::new(from.x + sample.x, waist, from.y + sample.y);
+                            if sample_within(collider, obs, origin) {
+                                within |= 1 << k;
+                            }
+                        }
+                    }
+                    touching[count] = Some(Touch {
+                        collider,
+                        transform: obs,
+                        within,
+                    });
+                    count += 1;
                 }
-                let delta_xz = Vec2::new(x - surface_pt.x, z - surface_pt.z);
-                let dist_xz = delta_xz.length();
-                if is_inside {
-                    let outward = (-delta_xz)
-                        .try_normalize()
-                        .or_else(|| {
-                            Vec2::new(world.x - obs.translation.x, world.z - obs.translation.z)
-                                .try_normalize()
-                        })
-                        .unwrap_or(Vec2::X);
-                    let pushed = Vec2::new(surface_pt.x, surface_pt.z) + outward * AI_BODY_RADIUS;
-                    x = pushed.x;
-                    z = pushed.y;
-                } else if dist_xz < AI_BODY_RADIUS {
-                    let outward = delta_xz
-                        .try_normalize()
-                        .or_else(|| {
-                            Vec2::new(world.x - surface_pt.x, world.z - surface_pt.z).try_normalize()
-                        })
-                        .unwrap_or(Vec2::X);
-                    let pushed = Vec2::new(surface_pt.x, surface_pt.z) + outward * AI_BODY_RADIUS;
-                    x = pushed.x;
-                    z = pushed.y;
+            }
+            // O disco do corpo é varrido ao longo do passo: pára a `AI_SKIN` da
+            // primeira superfície e desliza por ela. Quem anda por fora nunca entra.
+            let mut at = end;
+            if count > 0 {
+                at = from;
+                let mut remaining = step;
+                for _ in 0..AI_SWEEP_CONTACTS {
+                    let len = remaining.length();
+                    if len < 1e-6 {
+                        break;
+                    }
+                    let dir = remaining / len;
+                    let Some((travel, normal)) = sweep(&touching, at, waist, body.radius, dir, len)
+                    else {
+                        at += remaining;
+                        break;
+                    };
+                    at += dir * travel;
+                    let mut leftover = dir * (len - travel);
+                    leftover -= normal * leftover.dot(normal).min(0.0);
+                    remaining = leftover;
+                }
+            }
+            let (mut x, mut z) = (at.x, at.y);
+            // O que ainda sobrepõe (um corpo largado ao lado de uma parede, um
+            // poste mais fino do que as amostras do aro) sai pouco, todos os
+            // colliders de uma vez: dois empurrões opostos ficam no meio, sem
+            // passar de um lado para o outro a cada frame.
+            if count > 0 {
+                // Um orçamento por frame, repartido pelos passes: sai-se depressa
+                // mas sem um salto.
+                let mut budget = AI_DEPENETRATE_STEP;
+                for _ in 0..AI_DEPENETRATE_PASSES {
+                    let mut push = Vec2::ZERO;
+                    for touch in touching.iter().flatten() {
+                        let Some((direction, depth)) = probe_surface(
+                            touch.collider,
+                            touch.transform,
+                            Vec3::new(x, waist, z),
+                            body.band,
+                        )
+                        .and_then(|surface| surface.push(body.radius)) else {
+                            continue;
+                        };
+                        push += direction * depth;
+                    }
+                    if push == Vec2::ZERO || budget <= 0.0 {
+                        break;
+                    }
+                    let spend = push.length().min(budget);
+                    push = push.normalize_or_zero() * spend * 0.5;
+                    budget -= spend;
+                    x += push.x;
+                    z += push.y;
                 }
             }
             // A bolsa de interior vive DECLARADAMENTE fora do disco do mundo
@@ -993,14 +1440,24 @@ mod tests {
                 .unwrap()
                 .drive(Vec2::new(0.0, 4.0));
             tick(&mut app, 25);
-            let pos = app.world().entity(enemy).get::<Transform>().unwrap().translation;
+            let pos = app
+                .world()
+                .entity(enemy)
+                .get::<Transform>()
+                .unwrap()
+                .translation;
             let dist_xz = Vec2::new(pos.x, pos.z).length();
             assert!(
                 dist_xz >= rock_radius + 0.34,
                 "enemy entered rock collider: pos={pos:?} (dist_xz={dist_xz:.3})"
             );
         }
-        let end_pos = app.world().entity(enemy).get::<Transform>().unwrap().translation;
+        let end_pos = app
+            .world()
+            .entity(enemy)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
         assert!(
             end_pos.z > 0.5,
             "enemy slid past the rock instead of getting stuck: end_pos={end_pos:?}"
@@ -1047,7 +1504,12 @@ mod tests {
                 .unwrap()
                 .drive(Vec2::new(0.0, 1.1));
             tick(&mut app, 16);
-            let pos = app.world().entity(npc).get::<Transform>().unwrap().translation;
+            let pos = app
+                .world()
+                .entity(npc)
+                .get::<Transform>()
+                .unwrap()
+                .translation;
             let step = (pos - prev).length();
             assert!(
                 step < 0.03,
@@ -1091,10 +1553,268 @@ mod tests {
             .unwrap()
             .drive(Vec2::new(0.0, 1.1));
         tick(&mut app, 16);
-        let pos = app.world().entity(npc).get::<Transform>().unwrap().translation;
+        let pos = app
+            .world()
+            .entity(npc)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
         assert!(
             pos.length() < 0.03,
             "CharacterBodyCollider must not teleport AI movers: pos={pos:?}"
         );
+    }
+
+    /// Uma caixa fechada como trimesh (12 triângulos, normais para fora): a
+    /// forma das paredes e dos cascos do mundo.
+    fn box_trimesh(half: Vec3) -> avian3d::prelude::Collider {
+        let (x, y, z) = (half.x, half.y, half.z);
+        let vertices = vec![
+            [-x, -y, -z],
+            [x, -y, -z],
+            [x, y, -z],
+            [-x, y, -z],
+            [-x, -y, z],
+            [x, -y, z],
+            [x, y, z],
+            [-x, y, z],
+        ]
+        .into_iter()
+        .map(Vec3::from)
+        .collect();
+        let indices = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        avian3d::prelude::Collider::trimesh(vertices, indices)
+    }
+
+    fn obstacle(app: &mut App, at: Vec3, collider: avian3d::prelude::Collider) {
+        app.world_mut().spawn((
+            Transform::from_translation(at),
+            GlobalTransform::from(Transform::from_translation(at)),
+            collider,
+        ));
+    }
+
+    fn walker(app: &mut App, at: Vec3, body: Option<AiBody>) -> Entity {
+        let mut entity = app.world_mut().spawn((
+            Transform::from_translation(at),
+            GlobalTransform::from(Transform::from_translation(at)),
+            AiLocomotion::default(),
+            LocomotionProfile::authored(1.0, 4.0),
+        ));
+        if let Some(body) = body {
+            entity.insert(body);
+        }
+        entity.id()
+    }
+
+    /// Anda `frames` frames a pedir `desire`: a posição em cada um e quantos
+    /// metros deu desde o anterior.
+    fn walk(
+        app: &mut App,
+        walker: Entity,
+        desire: Vec2,
+        millis: u64,
+        frames: usize,
+    ) -> Vec<(Vec3, f32)> {
+        let mut out = Vec::with_capacity(frames);
+        let mut prev = app
+            .world()
+            .entity(walker)
+            .get::<Transform>()
+            .unwrap()
+            .translation;
+        for _ in 0..frames {
+            app.world_mut()
+                .entity_mut(walker)
+                .get_mut::<AiLocomotion>()
+                .unwrap()
+                .drive(desire);
+            tick(app, millis);
+            let pos = app
+                .world()
+                .entity(walker)
+                .get::<Transform>()
+                .unwrap()
+                .translation;
+            out.push((pos, (pos - prev).length()));
+            prev = pos;
+        }
+        out
+    }
+
+    /// Uma parede fina de trimesh à frente, a passos de 10 cm: o corpo pára à
+    /// distância do raio e nunca entra — colado a ela, frame após frame.
+    #[test]
+    fn test_locomotion_stops_short_of_a_thin_wall_and_never_enters_it() {
+        let mut app = locomotion_app();
+        let face = -0.025_f32;
+        obstacle(
+            &mut app,
+            Vec3::new(0.0, 1.0, 0.0),
+            box_trimesh(Vec3::new(3.0, 1.0, 0.025)),
+        );
+        let npc = walker(&mut app, Vec3::new(0.2, 0.0, -2.0), None);
+        let steps = walk(&mut app, npc, Vec2::new(0.0, 4.0), 25, 60);
+        for (k, (pos, step)) in steps.iter().enumerate() {
+            assert!(
+                pos.z <= face - AI_BODY_RADIUS + 0.03,
+                "frame {k}: entrou na zona da parede: {pos:?}"
+            );
+            assert!(*step <= 0.1 + 0.03, "frame {k}: passo de {step:.3} m");
+        }
+        let (last, step) = steps[steps.len() - 1];
+        assert!(
+            last.z < -0.3 && step < 1e-3,
+            "fica bloqueado à frente da parede: {last:?}, passo {step:.4}"
+        );
+    }
+
+    /// Quem nasce dentro de uma parede de trimesh sai pela face mais próxima,
+    /// aos poucos — nunca um salto — e depois anda livre.
+    #[test]
+    fn test_locomotion_leaves_a_wall_it_started_inside_little_by_little() {
+        let mut app = locomotion_app();
+        // A parede ocupa z ∈ [0.95, 1.05]; a sonda nasce 4 cm dentro da face de trás.
+        obstacle(
+            &mut app,
+            Vec3::new(0.0, 1.0, 1.0),
+            box_trimesh(Vec3::new(3.0, 1.0, 0.05)),
+        );
+        let npc = walker(&mut app, Vec3::new(0.0, 0.0, 0.99), None);
+        let steps = walk(&mut app, npc, Vec2::new(1.0, 0.0), 16, 60);
+        let (last, _) = steps[steps.len() - 1];
+        for (k, (pos, step)) in steps.iter().enumerate() {
+            assert!(
+                *step <= 1.0 * 0.016 + AI_DEPENETRATE_STEP + 0.01,
+                "frame {k}: salto de {step:.3} m ({pos:?})"
+            );
+        }
+        assert!(
+            last.z <= 0.95 - AI_BODY_RADIUS + 0.03,
+            "saiu para o lado de onde estava, à distância do raio: {last:?}"
+        );
+        assert!(last.x > 0.5, "e seguiu a andar: {last:?}");
+    }
+
+    /// No interior de um casco fechado (uma sala) ninguém é expulso: anda-se lá
+    /// dentro, e as paredes bloqueiam também desse lado. O antigo ramo «dentro»
+    /// atirava o corpo para a superfície mais próxima — os saltos de vários
+    /// metros num frame.
+    #[test]
+    fn test_locomotion_does_not_eject_a_body_from_the_interior_of_a_shell() {
+        let mut app = locomotion_app();
+        obstacle(
+            &mut app,
+            Vec3::new(0.0, 1.5, 0.0),
+            box_trimesh(Vec3::new(3.0, 1.5, 3.0)),
+        );
+        let npc = walker(&mut app, Vec3::ZERO, None);
+        let steps = walk(&mut app, npc, Vec2::new(1.0, 0.0), 16, 60);
+        let (last, _) = steps[steps.len() - 1];
+        for (k, (pos, step)) in steps.iter().enumerate() {
+            assert!(
+                *step < 0.03,
+                "frame {k}: passo de {step:.3} m — foi expulso ({pos:?})"
+            );
+        }
+        assert!(last.x > 0.5, "andou lá dentro: {last:?}");
+
+        // Já perto da parede de leste (x = 3), a andar para ela: bloqueia, sem sair.
+        let npc = walker(&mut app, Vec3::new(2.5, 0.0, 0.0), None);
+        let steps = walk(&mut app, npc, Vec2::new(1.0, 0.0), 25, 60);
+        for (k, (pos, step)) in steps.iter().enumerate() {
+            assert!(
+                pos.x <= 3.0 - AI_BODY_RADIUS + 0.03,
+                "frame {k}: entrou na parede por dentro: {pos:?}"
+            );
+            assert!(
+                *step <= 0.025 + 0.03,
+                "frame {k}: passo de {step:.3} m ({pos:?})"
+            );
+        }
+        let (last, step) = steps[steps.len() - 1];
+        assert!(
+            last.z.abs() < 1e-3 && step < 1e-3,
+            "fica bloqueado por dentro: {last:?}, passo {step:.4}"
+        );
+    }
+
+    /// No interior de uma forma convexa (o casulo de um hull, uma caixa) é
+    /// livre: quem lá nasceu anda e sai, sem ser expulso.
+    #[test]
+    fn test_locomotion_leaves_the_interior_of_a_convex_shape_freely() {
+        let mut app = locomotion_app();
+        obstacle(
+            &mut app,
+            Vec3::new(0.0, 1.0, 0.0),
+            avian3d::prelude::Collider::cuboid(4.0, 2.0, 4.0),
+        );
+        // A 20 cm da face de +z (z = 2), por dentro, a andar para fora.
+        let npc = walker(&mut app, Vec3::new(0.0, 0.0, 1.8), None);
+        let steps = walk(&mut app, npc, Vec2::new(0.0, 1.0), 25, 60);
+        for (k, (pos, step)) in steps.iter().enumerate() {
+            assert!(
+                *step <= 0.025 + AI_DEPENETRATE_STEP + 0.01,
+                "frame {k}: passo de {step:.3} m — foi expulso ou travado ({pos:?})"
+            );
+        }
+        let (last, _) = steps[steps.len() - 1];
+        assert!(last.z > 2.2, "saiu pela face por onde andava: {last:?}");
+    }
+
+    /// O corpo é o do [`AiBody`]: um urso de 0,60 m de raio pára mais longe da
+    /// mesma rocha do que um humano, e o corpo escala com o transform.
+    #[test]
+    fn test_ai_body_decides_the_clearance_and_scales() {
+        assert_eq!(AiBody::default(), AiBody::HUMAN);
+        let bear = AiBody::HUMAN.scaled(Vec3::new(0.6 / AI_BODY_RADIUS, 1.0, 0.6 / AI_BODY_RADIUS));
+        assert!((bear.radius - 0.6).abs() < 1e-5 && (bear.waist - AI_WAIST_HEIGHT).abs() < 1e-5);
+        let cub = AiBody::HUMAN.scaled(Vec3::splat(0.62));
+        assert!((cub.radius - AI_BODY_RADIUS * 0.62).abs() < 1e-5);
+        // Sem medidas é o humano padrão.
+        assert_eq!(
+            AiBody {
+                radius: 0.0,
+                waist: 0.0,
+                band: 0.0
+            }
+            .scaled(Vec3::ONE),
+            AiBody::HUMAN
+        );
+        assert_eq!(AiBody::HUMAN.scaled(Vec3::splat(f32::NAN)), AiBody::HUMAN);
+
+        let rock_radius = 0.80_f32;
+        for (body, clearance) in [(AiBody::HUMAN, AI_BODY_RADIUS), (bear, 0.6)] {
+            let mut app = locomotion_app();
+            obstacle(
+                &mut app,
+                Vec3::new(0.0, 0.5, 0.0),
+                avian3d::prelude::Collider::cylinder(rock_radius, 1.0),
+            );
+            let npc = walker(&mut app, Vec3::new(0.0, 0.0, -3.0), Some(body));
+            let steps = walk(&mut app, npc, Vec2::new(0.0, 3.0), 25, 60);
+            for (k, (pos, _)) in steps.iter().enumerate() {
+                assert!(
+                    pos.xz().length() >= rock_radius + clearance - 0.04,
+                    "raio {clearance}: frame {k}: entrou na rocha: {pos:?}"
+                );
+            }
+            // Bloqueado de frente: ao fim de 1,5 s ainda está do lado de onde veio.
+            let (last, _) = steps[steps.len() - 1];
+            assert!(last.z < rock_radius, "passou para trás da rocha: {last:?}");
+        }
     }
 }

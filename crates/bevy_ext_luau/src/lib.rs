@@ -26,10 +26,9 @@
 //! PENDENTES (documentados no relatório da migração): F6 IA/combate
 //! (`sense`/`wander_target`/`next_state`/`entity_damage`/`radial_damage`/
 //! `fire_projectile`/`push_player`), F7 save/câmara/resto (`save*`/`quit`/
-//! `locale`/`say`/`prompt`/`markers`/`a11y`/`net_role`), F8
-//! `viber.nlu`/`viber.decision` (features CelerAI) e `viber.vael` (do
-//! próprio jogo). Timers/signals (`viber.after`/`viber.signals`) seguem na
-//! onda do host.
+//! `locale`/`say`/`prompt`/`markers`/`a11y`/`net_role`) e F8
+//! (`viber.vael`, do próprio jogo). Timers/signals
+//! (`viber.after`/`viber.signals`) seguem na onda do host.
 
 pub mod commands;
 // Onda final do DELETE-MONOLITH (2026-11-15): os componentes da ligação
@@ -43,18 +42,13 @@ pub mod events;
 pub mod exports;
 pub mod game;
 pub mod keys;
-// F8: os módulos IA são INCONDICIONAIS (o `mod imp` é que é cfg-gated —
-// sem a feature, `available()`=false e o jogo segue no fluxo antigo). Assim
-// o shim do monólito resolve em qualquer estado de features e o monólito
-// reencaminha as dele (`nlu = ["dep:celer-nlu", "bevy_ext_luau/nlu"]`).
-pub mod nlu;
 pub mod ownership;
 pub mod props;
 pub mod repl;
+pub mod script_timing;
 pub mod sfx;
 pub mod surfaces;
 pub mod timers;
-pub mod decision;
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -404,6 +398,7 @@ fn seed_pre_handling(
             script.path().map(|path| path.to_string()).unwrap_or_default()
         }
     };
+    script_timing::mark(&path);
     let elapsed = globals().read().map(|g| g.time).unwrap_or(0.0);
     timers::seed_script_identity(&**context, &path, elapsed);
     Ok(())
@@ -428,7 +423,7 @@ fn init_context(
         }
     };
     context.set_app_data(events::ScriptPath(path));
-    // Pasta de scripts POR VM (para `viber.load`/`decision.load`/`nlu.load`
+    // Pasta de scripts POR VM (para `viber.load`
     // no top-level do script, antes do primeiro `publish_globals`).
     if let Some(dir) = game::process_scripts_dir() {
         context.set_app_data(game::ScriptsDir(Some(dir)));
@@ -2535,10 +2530,6 @@ fn install_viber_api_with(
     entity::install(lua, &viber, globals.clone())?;
     props::install(lua, &viber, globals.clone())?;
     timers::install(lua, &viber)?;
-    // F8: runtimes IA (sem a feature, `available()`=false e o jogo segue no
-    // fluxo antigo — o mesmo contrato do stub do monólito).
-    nlu::install(lua, &viber)?;
-    decision::install(lua, &viber)?;
 
     // ── F6 (IA/combate/cinemática) ───────────────────────────────────────
 

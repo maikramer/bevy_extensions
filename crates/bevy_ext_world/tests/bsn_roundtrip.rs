@@ -457,6 +457,58 @@ fn cerca_sem_linha_nao_migra() {
     assert!(lifted.components.is_empty(), "{:?}", lifted.consumed);
 }
 
+/// A ponte levanta pela chave (`bridge-*` só existem nela), em qualquer tag, e
+/// a migração não muda o mundo: antes e depois carregam igual.
+#[test]
+fn pontes_migram_pela_chave_em_qualquer_tag() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let xml = dir.path().join("world.xml");
+    fs::write(
+        &xml,
+        r##"<world static="true">
+  <Entity name="ponte" bridge-style="rope_plank" bridge-points="-7 0 0; 7 0 0" bridge-rise="-0.04" bridge-collider="deck" />
+  <Group name="vau" translation="4 0 4"><Entity bridge-points="0 2 0; 0 2 9; 0 2 18" bridge-kind="plank" bridge-width="4" bridge-seed="7" /></Group>
+</world>"##,
+    )
+    .expect("xml");
+    let text = emit_file(&xml, dir.path(), EmitOptions::default()).expect("emit");
+    let (migrated, report) = bevy_ext_world::bsn::specs::migrate_text(&text);
+    assert_eq!(report.nodes, 2, "{migrated}");
+    assert_eq!(
+        migrated.matches("bevy_ext_scene::BridgeSpec").count(),
+        2,
+        "{migrated}"
+    );
+    assert!(!migrated.contains("key: \"bridge-"), "{migrated}");
+    assert_eq!(
+        bevy_ext_world::bsn::specs::migrate_text(&migrated).0,
+        migrated,
+        "idempotente"
+    );
+
+    let before = dir.path().join("before.bsn");
+    fs::write(&before, &text).expect("before");
+    let after = dir.path().join("after.bsn");
+    fs::write(&after, &migrated).expect("after");
+    let a = load_bsn_world(&before).expect("load before");
+    let b = load_bsn_world(&after).expect("load after");
+    let same =
+        bevy_ext_world::bsn::worlds_equivalent(&a.root_attrs, &a.nodes, &b.root_attrs, &b.nodes);
+    assert!(same.is_ok(), "{same:?}\n{migrated}");
+}
+
+/// Um `bridge-*` sem linha não é ponte: fica no `WorldNode` para o lint do
+/// mundo o acusar, em vez de uma `BridgeSpec` vazia.
+#[test]
+fn ponte_sem_linha_nao_migra() {
+    let attrs = vec![
+        ("name".to_string(), "ponte".to_string()),
+        ("bridge-style".to_string(), "rope_plank".to_string()),
+    ];
+    let lifted = bevy_ext_world::bsn::specs::lift_specs("Entity", &attrs);
+    assert!(lifted.components.is_empty(), "{:?}", lifted.consumed);
+}
+
 /// Um nó que já tem o componente (e o atributo homónimo, como fica depois de
 /// o editor voltar a gravar) não ganha um segundo componente.
 #[test]

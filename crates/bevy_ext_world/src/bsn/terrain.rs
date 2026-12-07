@@ -65,9 +65,7 @@ where
 {
     let value = jackdaw_bsn::get_bsn_field(ast, entity, T::type_path(), "")?;
     let partial = jackdaw_bsn::bsn_value_to_reflect(&value, TypeId::of::<T>(), registry(), None)?;
-    let mut out = T::default();
-    out.try_apply(partial.as_ref()).ok()?;
-    Some(out)
+    crate::bsn::value::from_document(partial)
 }
 
 /// Funde o `VoxelTerrain` nas chaves com ida-e-volta exacta do `<Terrain>`.

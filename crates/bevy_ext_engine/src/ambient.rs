@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 
 use bevy::animation::AnimationPlayer;
+use bevy::animation::graph::AnimationNodeIndex;
 use bevy::animation::transition::AnimationTransitions;
 use bevy::prelude::*;
 use bevy_ext_core::animation::CharacterAnimator;
@@ -311,9 +312,10 @@ pub fn npc_gesture_system(
         if animator.is_busy() || animator.state != Some(crate::animation::AnimState::Idle) {
             continue;
         }
-        let Some(node) = animator
-            .node_matching(|n| n.contains("talk") || n.contains("wave") || n.contains("call"))
-        else {
+        // O rig de um NPC com script é FILHO da entidade do script e também
+        // passa aqui; uma pose do script (sentado) é uma acção longa, por isso
+        // `is_busy()` acima já a protege.
+        let Some(node) = idle_gesture_node(&animator) else {
             continue;
         };
         crate::animation::play_action(
@@ -324,6 +326,21 @@ pub fn npc_gesture_system(
             false,
         );
     }
+}
+
+/// Clip do gesto idle: nome EXACTO primeiro (`talk` → `wave` → `call`) e só
+/// depois por substring — e nunca um clip sentado/deitado. A ordem dos clips
+/// no GLB do ancião é `idle, no, sit, sittalk, talk…`: o `contains("talk")`
+/// antigo apanhava `sittalk` e o NPC de pé tocava a pose sentada.
+pub fn idle_gesture_node(animator: &CharacterAnimator) -> Option<AnimationNodeIndex> {
+    const WANTED: [&str; 3] = ["talk", "wave", "call"];
+    let posture = |n: &str| n.starts_with("sit") || n.contains("lie") || n.contains("sleep");
+    WANTED
+        .iter()
+        .find_map(|want| animator.node_matching(|n| n == *want))
+        .or_else(|| {
+            animator.node_matching(|n| !posture(n) && WANTED.iter().any(|want| n.contains(want)))
+        })
 }
 
 /// Intensidade da lanterna à noite (lm).
@@ -411,6 +428,31 @@ pub fn lantern_driver(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rig(names: &[&str]) -> CharacterAnimator {
+        let nodes = (0..names.len()).map(|i| AnimationNodeIndex::new(i + 1)).collect();
+        CharacterAnimator::new(
+            names.iter().map(|n| n.to_string()).collect(),
+            nodes,
+            vec![1.0; names.len()],
+            Entity::PLACEHOLDER,
+            None,
+        )
+    }
+
+    /// O GLB do ancião traz `sittalk` ANTES de `talk`: o gesto de pé tem de
+    /// ser o `talk` exacto, e um rig só com clips sentados não gesticula.
+    #[test]
+    fn idle_gesture_prefers_exact_names_and_never_sits() {
+        let elder = rig(&["idle", "no", "sit", "sittalk", "talk", "walk", "yes"]);
+        assert_eq!(idle_gesture_node(&elder), Some(AnimationNodeIndex::new(5)));
+        let seated_only = rig(&["idle", "sit", "sittalk"]);
+        assert_eq!(idle_gesture_node(&seated_only), None);
+        let merchant = rig(&["call", "idle", "talk"]);
+        assert_eq!(idle_gesture_node(&merchant), Some(AnimationNodeIndex::new(3)));
+        let fuzzy = rig(&["idle", "Animator3D_TalkLoop"]);
+        assert_eq!(idle_gesture_node(&fuzzy), Some(AnimationNodeIndex::new(2)));
+    }
 
     #[test]
     fn point_shadow_needs_rank_and_distance() {

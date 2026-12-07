@@ -70,7 +70,7 @@ fn install(lua: &Lua) -> mlua::Result<()> {
     // A mesma tabela `viber` dos contextos BMS (globals/store estáticos
     // partilhados com o jogo a correr).
     crate::install_viber_api(lua)?;
-    // Pasta de scripts desta VM (o `viber.load`/`decision.load` da REPL lê-a
+    // Pasta de scripts desta VM (o `viber.load` da REPL lê-a
     // do app data; o static do processo é a fonte publicada pelo integrador).
     if let Some(dir) = crate::game::process_scripts_dir() {
         lua.set_app_data(crate::game::ScriptsDir(Some(dir)));

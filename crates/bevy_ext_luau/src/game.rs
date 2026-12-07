@@ -195,7 +195,7 @@ pub(crate) fn read_scripts_dir(lua: &Lua) -> Option<PathBuf> {
 
 /// A pasta de scripts publicada pelo integrador (omissão do processo), para
 /// semear o app data POR VM em [`crate::init_context`]/REPL — o top-level de
-/// um script (e a REPL) pede `viber.load`/`decision.load`/`nlu.load` ANTES do
+/// um script (e a REPL) pede `viber.load` ANTES do
 /// primeiro `publish_globals`; só com o static isso dava "sem scripts_dir"
 /// (visto no `hud.lua` a 2026-11-15).
 pub(crate) fn process_scripts_dir() -> Option<PathBuf> {
@@ -608,6 +608,7 @@ pub fn reset_game_state_for_tests() {
 /// esta instalação pelo shim `viber::luau::game`.)
 pub fn install(lua: &Lua, viber: &Table, store: Arc<RwLock<GameStore>>) -> mlua::Result<()> {
     lua.set_app_data(GameStoreRef(store.clone()));
+    let near_store = store.clone();
     let proxy = build_game_proxy(lua, store)?;
 
     // viber.game() — o MESMO proxy em todas as chamadas (`local game =
@@ -618,6 +619,23 @@ pub fn install(lua: &Lua, viber: &Table, store: Arc<RwLock<GameStore>>) -> mlua:
     viber.set(
         "game",
         lua.create_function(move |_, ()| Ok(game_proxy.clone()))?,
+    )?;
+
+    // viber.game_near(raiz, cx, cz, alcance) — as linhas da tabela partilhada
+    // `viber.game()[raiz]` (`enemies`) cujas folhas `x`/`z` caem a `alcance`
+    // de (cx, cz), como tabelas SIMPLES (cópia das folhas primitivas de cada
+    // linha; sub-tabelas ficam de fora), por chave. Uma linha sem `x`/`z`
+    // conta como no centro (o `(e.x or cx) - cx` do Lua). Ler o registo pelo
+    // proxy custava ~1,5 ms por `rules.hostiles()` com 262 criaturas — uma
+    // chamada Rust por campo e por linha; aqui é uma passagem com 2 lookups
+    // por linha e só as próximas são copiadas (2026-11-26).
+    viber.set(
+        "game_near",
+        lua.create_function(
+            move |lua, (root, cx, cz, range): (String, f64, f64, f64)| -> mlua::Result<Table> {
+                game_near(lua, &near_store, &root, cx, cz, range)
+            },
+        )?,
     )?;
 
     // `pairs(proxy)` no Luau não consulta metamétodos (o `for .. in` sim):
@@ -790,6 +808,9 @@ fn build_game_proxy(lua: &Lua, store: Arc<RwLock<GameStore>>) -> mlua::Result<Ta
     cache_mt.set("__mode", "v")?;
     cache.set_metatable(Some(cache_mt))?;
     lua.set_named_registry_value("viber_game_nested", cache)?;
+    // Metamétodos partilhados dos proxies aninhados: recriados com ESTE
+    // store no próximo `nested_proxy` (um proxy raiz novo pode trazer outro).
+    lua.unset_named_registry_value("viber_game_nested_fns")?;
     let mt = lua.create_table()?;
 
     // Geração vista por este proxy (partilhada pelos metamétodos —
@@ -890,8 +911,7 @@ fn build_game_proxy(lua: &Lua, store: Arc<RwLock<GameStore>>) -> mlua::Result<Ta
                 .map(|(k, _)| k)
                 .collect();
             if let Ok(s) = iter_store.read() {
-                for key in s.map.keys() {
-                    let root = key.split([PATH_SEP, TABLE_MARK]).next().unwrap_or(key);
+                for root in direct_children(&s.map, "") {
                     keys.push(Value::String(lua.create_string(root)?));
                 }
             }
@@ -1208,6 +1228,95 @@ fn read_path(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: &str) -> mlua::Res
     }
 }
 
+/// Segmentos filhos directos das chaves que começam por `prefix` (o caminho
+/// do pai + [`PATH_SEP`], ou `""` para a raiz), por ordem do mapa, um por
+/// filho.
+///
+/// Salta a subárvore de cada filho com um seek em vez de a percorrer: as
+/// folhas de `seg` (`prefix seg ␟ …`) são contíguas no `BTreeMap` e acabam
+/// antes de `prefix seg` + `'\u{20}'` (o carácter a seguir ao [`PATH_SEP`]).
+/// Percorrer tudo custava ~1,5 ms por `pairs(game.enemies)` com 262
+/// criaturas (~15 folhas cada) e ~1,3 ms por `pairs(vael.game())`
+/// (2026-11-26).
+fn direct_children<'a>(map: &'a BTreeMap<String, GameValue>, prefix: &str) -> Vec<&'a str> {
+    use std::ops::Bound;
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut range = map.range::<str, _>((Bound::Included(prefix), Bound::Unbounded));
+    let mut skip = String::new();
+    while let Some((key, _)) = range.next() {
+        let Some(rest) = key.strip_prefix(prefix) else {
+            break;
+        };
+        let end = rest.find([PATH_SEP, TABLE_MARK]).unwrap_or(rest.len());
+        let segment = &rest[..end];
+        if out.last() != Some(&segment) {
+            out.push(segment);
+        }
+        if rest[end..].starts_with(PATH_SEP) {
+            skip.clear();
+            skip.push_str(prefix);
+            skip.push_str(segment);
+            skip.push('\u{20}');
+            range = map.range::<str, _>((Bound::Included(skip.as_str()), Bound::Unbounded));
+        }
+    }
+    out
+}
+
+/// Ver `viber.game_near` no [`install`].
+fn game_near(
+    lua: &Lua,
+    store: &Arc<RwLock<GameStore>>,
+    root: &str,
+    cx: f64,
+    cz: f64,
+    range: f64,
+) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    let Ok(s) = store.read() else {
+        return Ok(out);
+    };
+    let prefix = format!("{root}{PATH_SEP}");
+    let mut row = String::new();
+    let mut leaf = String::new();
+    let num_at = |leaf: &str| match s.map.get(leaf) {
+        Some(GameValue::Num(n)) => Some(*n),
+        _ => None,
+    };
+    for segment in direct_children(&s.map, &prefix) {
+        row.clear();
+        row.push_str(&prefix);
+        row.push_str(segment);
+        row.push(PATH_SEP);
+        leaf.clear();
+        leaf.push_str(&row);
+        leaf.push_str("sx");
+        let x = num_at(&leaf).unwrap_or(cx);
+        leaf.truncate(row.len());
+        leaf.push_str("sz");
+        let z = num_at(&leaf).unwrap_or(cz);
+        let (dx, dz) = (x - cx, z - cz);
+        if dx * dx + dz * dz > range * range {
+            continue;
+        }
+        let copy = lua.create_table()?;
+        for (key, value) in s
+            .map
+            .range::<str, _>((std::ops::Bound::Included(row.as_str()), std::ops::Bound::Unbounded))
+        {
+            let Some(field) = key.strip_prefix(row.as_str()) else {
+                break;
+            };
+            if field.contains([PATH_SEP, TABLE_MARK]) || matches!(value, GameValue::Null) {
+                continue;
+            }
+            copy.raw_set(decode_segment(lua, field)?, value.clone().into_lua(lua)?)?;
+        }
+        out.raw_set(decode_segment(lua, segment)?, copy)?;
+    }
+    Ok(out)
+}
+
 /// Filhos directos de um caminho (chaves decodificadas, por ordem do mapa).
 fn child_keys(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: &str) -> mlua::Result<Vec<Value>> {
     let segments: Vec<String> = {
@@ -1215,18 +1324,10 @@ fn child_keys(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: &str) -> mlua::Re
             return Ok(Vec::new());
         };
         let prefix = format!("{path}{PATH_SEP}");
-        let mut out: Vec<String> = Vec::new();
-        for (key, _) in s.map.range(prefix.clone()..) {
-            let Some(rest) = key.strip_prefix(&prefix) else {
-                break;
-            };
-            let segment = rest.split([PATH_SEP, TABLE_MARK]).next().unwrap_or(rest);
-            if out.last().map(String::as_str) != Some(segment) {
-                out.push(segment.to_string());
-            }
-        }
-        out.dedup();
-        out
+        direct_children(&s.map, &prefix)
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
     };
     segments
         .iter()
@@ -1266,17 +1367,46 @@ fn nested_proxy(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: String) -> mlua
     if let Ok(Some(hit)) = cache.raw_get::<Option<Table>>(path.as_str()) {
         return Ok(hit);
     }
+    // Os metamétodos são PARTILHADOS por todos os proxies da VM e lêem o
+    // caminho do `__game_path` da metatabela; só a metatabela (com o
+    // caminho) é por proxy. Antes cada proxy criava 4 closures Rust: a cache
+    // é fraca, o GC leva-os entre frames e um `pairs(game.enemies)` com 262
+    // criaturas recriava 262 proxies — ~1,1 ms só nisso (2026-11-26).
+    let fns = nested_metamethods(lua, store)?;
     let proxy = lua.create_table()?;
-    let mt = lua.create_table()?;
+    let mt = lua.create_table_with_capacity(0, 5)?;
     mt.raw_set("__game_path", path.as_str())?;
+    mt.raw_set("__index", fns.raw_get::<Function>("__index")?)?;
+    mt.raw_set("__newindex", fns.raw_get::<Function>("__newindex")?)?;
+    mt.raw_set("__iter", fns.raw_get::<Function>("__iter")?)?;
+    mt.raw_set("__len", fns.raw_get::<Function>("__len")?)?;
+    proxy.set_metatable(Some(mt))?;
+    cache.raw_set(path.as_str(), proxy.clone())?;
+    Ok(proxy)
+}
+
+/// Caminho de um proxy aninhado dentro de um metamétodo partilhado.
+fn nested_path(proxy: &Table) -> mlua::Result<String> {
+    proxy_path(proxy)
+        .ok_or_else(|| mlua::Error::runtime("viber.game(): proxy aninhado sem `__game_path`"))
+}
+
+/// Os 4 metamétodos dos proxies aninhados, criados UMA vez por VM (o store
+/// é o da VM: o mesmo `Arc` que o proxy raiz segura).
+fn nested_metamethods(lua: &Lua, store: &Arc<RwLock<GameStore>>) -> mlua::Result<Table> {
+    const KEY: &str = "viber_game_nested_fns";
+    if let Ok(fns) = lua.named_registry_value::<Table>(KEY) {
+        return Ok(fns);
+    }
+    let fns = lua.create_table()?;
 
     let index_store = store.clone();
-    let index_path = path.clone();
-    mt.raw_set(
+    fns.raw_set(
         "__index",
         lua.create_function(
-            move |lua, (_proxy, key): (Table, Value)| -> mlua::Result<Value> {
-                let Some(child) = append_child_path(&index_path, &key) else {
+            move |lua, (proxy, key): (Table, Value)| -> mlua::Result<Value> {
+                let path = nested_path(&proxy)?;
+                let Some(child) = append_child_path(&path, &key) else {
                     return Ok(Value::Nil);
                 };
                 read_path(lua, &index_store, &child)
@@ -1285,12 +1415,12 @@ fn nested_proxy(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: String) -> mlua
     )?;
 
     let newindex_store = store.clone();
-    let newindex_path = path.clone();
-    mt.raw_set(
+    fns.raw_set(
         "__newindex",
         lua.create_function(
-            move |_, (_proxy, key, value): (Table, Value, Value)| -> mlua::Result<()> {
-                let Some(child) = append_child_path(&newindex_path, &key) else {
+            move |_, (proxy, key, value): (Table, Value, Value)| -> mlua::Result<()> {
+                let path = nested_path(&proxy)?;
+                let Some(child) = append_child_path(&path, &key) else {
                     return Err(mlua::Error::runtime(
                         "viber.game(): chave de tabela partilhada tem de ser string ou número",
                     ));
@@ -1301,26 +1431,26 @@ fn nested_proxy(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: String) -> mlua
     )?;
 
     let iter_store = store.clone();
-    let iter_path = path.clone();
-    mt.raw_set(
+    fns.raw_set(
         "__iter",
         lua.create_function(move |lua, proxy: Table| -> mlua::Result<Function> {
-            let keys = child_keys(lua, &iter_store, &iter_path)?;
+            let path = nested_path(&proxy)?;
+            let keys = child_keys(lua, &iter_store, &path)?;
             iter_keys(lua, proxy, keys)
         })?,
     )?;
 
     let len_store = store.clone();
-    let len_path = path.clone();
-    mt.raw_set(
+    fns.raw_set(
         "__len",
-        lua.create_function(move |_, _proxy: Table| -> mlua::Result<i64> {
+        lua.create_function(move |_, proxy: Table| -> mlua::Result<i64> {
+            let path = nested_path(&proxy)?;
             let Ok(s) = len_store.read() else {
                 return Ok(0);
             };
             let mut n = 0i64;
             loop {
-                let child = child_path(&len_path, &format!("n{}", n + 1));
+                let child = child_path(&path, &format!("n{}", n + 1));
                 if s.map.contains_key(&child) || is_table_at(&s.map, &child) {
                     n += 1;
                 } else {
@@ -1330,9 +1460,8 @@ fn nested_proxy(lua: &Lua, store: &Arc<RwLock<GameStore>>, path: String) -> mlua
         })?,
     )?;
 
-    proxy.set_metatable(Some(mt))?;
-    cache.raw_set(path.as_str(), proxy.clone())?;
-    Ok(proxy)
+    lua.set_named_registry_value(KEY, fns.clone())?;
+    Ok(fns)
 }
 
 /// Descarta o overlay de sessão quando o store mudou de geração (o
@@ -1376,6 +1505,80 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
+    /// `game_near` devolve só as linhas no alcance, como tabelas simples
+    /// com as folhas primitivas (sub-tabelas de fora); sem `x`/`z` = centro.
+    #[test]
+    fn game_near_filtra_por_distancia() {
+        let store = Arc::new(RwLock::new(GameStore::default()));
+        let lua = Lua::new();
+        let viber = lua.create_table().expect("viber");
+        install(&lua, &viber, store).expect("install");
+        lua.globals().set("vael", viber).expect("global");
+        let out: String = lua
+            .load(
+                r#"
+local g = vael.game()
+g.enemies = {}
+g.enemies[1] = { x = 1, z = 0, hp = 5, kind = "wolf", fx = { a = 1 } }
+g.enemies[2] = { x = 50, z = 0, hp = 9 }
+g.enemies[3] = { hp = 3 }
+local near = vael.game_near("enemies", 0, 0, 10)
+local ids = {}
+for id, e in pairs(near) do ids[#ids + 1] = id .. ":" .. tostring(e.hp) .. ":" .. tostring(e.kind) .. ":" .. tostring(e.fx) end
+table.sort(ids)
+return table.concat(ids, ",")
+"#,
+            )
+            .eval()
+            .expect("lua");
+        assert_eq!(out, "1:5:wolf:nil,3:3:nil:nil");
+    }
+
+    /// O seek por subárvore dá os mesmos filhos que percorrer folha a folha,
+    /// incluindo segmentos que são prefixo de outros (`s1`/`s12`/`s1 `),
+    /// marcas de tabela vazia e folhas planas na raiz.
+    #[test]
+    fn direct_children_igual_ao_varrimento() {
+        let sep = PATH_SEP;
+        let mark = TABLE_MARK;
+        let keys = [
+            "hp".to_string(),
+            "hp2".to_string(),
+            format!("enemies{mark}"),
+            format!("enemies{sep}n1{sep}shp"),
+            format!("enemies{sep}n1{sep}sx"),
+            format!("enemies{sep}n12{sep}shp"),
+            format!("enemies{sep}n12{mark}"),
+            format!("enemies{sep}n1 {sep}sx"),
+            format!("enemies{sep}n2"),
+            format!("enemies{sep}n3{mark}"),
+            format!("enemies "),
+            format!("zeta{sep}sa{sep}sb{sep}sc"),
+        ];
+        let map: BTreeMap<String, GameValue> =
+            keys.iter().map(|k| (k.clone(), GameValue::Num(1.0))).collect();
+        let naive = |prefix: &str| -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            for key in map.keys() {
+                let Some(rest) = key.strip_prefix(prefix) else { continue };
+                let seg = rest.split([PATH_SEP, TABLE_MARK]).next().unwrap_or(rest);
+                if out.last().map(String::as_str) != Some(seg) {
+                    out.push(seg.to_string());
+                }
+            }
+            out
+        };
+        for prefix in ["".to_string(), format!("enemies{sep}"), format!("enemies{sep}n1{sep}"), format!("zeta{sep}")] {
+            let fast: Vec<String> =
+                direct_children(&map, &prefix).into_iter().map(str::to_owned).collect();
+            assert_eq!(fast, naive(&prefix), "prefixo {prefix:?}");
+        }
+        assert_eq!(
+            direct_children(&map, ""),
+            vec!["enemies", "enemies ", "hp", "hp2", "zeta"]
+        );
+    }
+
     use super::*;
     use serde_json::json;
     use std::collections::BTreeMap;

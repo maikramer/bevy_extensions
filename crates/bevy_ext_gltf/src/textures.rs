@@ -22,7 +22,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy::asset::{AssetEvent, AssetId, Assets};
-use bevy::image::{Image, ImageAddressMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::image::{Image, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
@@ -282,10 +282,19 @@ pub fn apply_mip_chain(image: &mut Image, chain: Vec<u8>, levels: u32, world_til
     // único de maior compressão é que era amostrado, e é isso que cintila.
     // (Tiled já recebe aniso 8 via `world_tiled_sampler`.)
     if !world_tiled {
-        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-            anisotropy_clamp: 8,
-            ..ImageSamplerDescriptor::linear()
-        });
+        // Preserve any explicit sampler already authored by the loader (e.g.
+        // glTF REPEAT wrap modes on buildings/props whose UVs tile past [0, 1]):
+        // blindly replacing `image.sampler` with `ImageSamplerDescriptor::linear()`
+        // reset `address_mode_u/v` back to ClampToEdge and streaked every tiled GLB.
+        let mut desc = match &image.sampler {
+            ImageSampler::Descriptor(existing) => existing.clone(),
+            ImageSampler::Default => ImageSamplerDescriptor::linear(),
+        };
+        desc.mag_filter = ImageFilterMode::Linear;
+        desc.min_filter = ImageFilterMode::Linear;
+        desc.mipmap_filter = ImageFilterMode::Linear;
+        desc.anisotropy_clamp = desc.anisotropy_clamp.max(8);
+        image.sampler = ImageSampler::Descriptor(desc);
     }
 }
 
@@ -512,13 +521,31 @@ mod tests {
         assert_eq!(sampler_of(&image), (ImageAddressMode::Repeat, 8));
     }
 
-    /// Não-tiled mantém ClampToEdge (default de `linear()`): GLBs e afins
-    /// não devem ganhar REPEAT só porque o chão precisa.
+    /// Não-tiled mantém ClampToEdge (default de `linear()`): imagens simples
+    /// sem sampler explícito não ganham REPEAT.
     #[test]
     fn test_patch_plain_keeps_clamp_address_mode() {
         let mut image = rgba_image(8, 4, [255, 0, 0, 255]);
         patch_image(&mut image, false);
         assert_eq!(sampler_of(&image), (ImageAddressMode::ClampToEdge, 8));
+    }
+
+    /// Texturas de GLB com REPEAT explícito no sampler (edifícios/casas com UV
+    /// em metros fora de [0, 1]) NÃO podem perder REPEAT ao gerar mipmaps.
+    #[test]
+    fn test_patch_preserves_gltf_repeat_address_mode() {
+        let mut image = rgba_image(8, 8, [200, 180, 160, 255]);
+        image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::Repeat,
+            address_mode_v: ImageAddressMode::Repeat,
+            ..ImageSamplerDescriptor::linear()
+        });
+        patch_image(&mut image, false);
+        assert_eq!(image.texture_descriptor.mip_level_count, 4);
+        assert_eq!(sampler_of(&image), (ImageAddressMode::Repeat, 8));
+        if let ImageSampler::Descriptor(d) = &image.sampler {
+            assert_eq!(d.address_mode_v, ImageAddressMode::Repeat);
+        }
     }
 
     /// The per-channel implementation this filter replaced, kept verbatim as

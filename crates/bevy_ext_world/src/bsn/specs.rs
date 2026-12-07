@@ -14,9 +14,10 @@ use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use bevy::reflect::{FromReflect, PartialReflect, Reflect, TypePath, TypeRegistry};
 use bevy_ext_scene::{
-    AttrSpec, AudioMixerSpec, AuthoredProps, BiomeRegionSpec, BodySpec, CameraSpec, ColliderSpec,
-    Destructible, FenceSpec, FloraStation, Harvestable, InteriorSceneSpec, ModelLod, MusicLayerSpec,
-    NodeSpecs, ParticleSpec, PortalSpec, ScriptRef, SpawnExclusionSpec,
+    AttrSpec, AudioMixerSpec, AuthoredProps, BiomeRegionSpec, BodySpec, BridgeSpec, BuildingSpec,
+    CameraSpec, ColliderSpec, Destructible, FenceSpec, FloraStation, Harvestable,
+    InteriorSceneSpec, ModelLod, MusicLayerSpec, NodeSpecs, ParticleSpec, PortalSpec, ScriptRef,
+    SpawnExclusionSpec,
 };
 
 use crate::xml::NodeOrigin;
@@ -58,9 +59,7 @@ where
     let value = patch_to_bsn_value(patch)?;
     let value = normalize_options(&value, TypeId::of::<T>(), registry());
     let partial = jackdaw_bsn::bsn_value_to_reflect(&value, TypeId::of::<T>(), registry(), None)?;
-    let mut out = T::default();
-    out.try_apply(partial.as_ref()).ok()?;
-    Some(out)
+    crate::bsn::value::from_document(partial)
 }
 
 /// Lê um componente tipado do nó (o caminho do load, por `type_path`).
@@ -71,9 +70,7 @@ where
     let value = jackdaw_bsn::get_bsn_field(ast, entity, T::type_path(), "")?;
     let value = normalize_options(&value, TypeId::of::<T>(), registry());
     let partial = jackdaw_bsn::bsn_value_to_reflect(&value, TypeId::of::<T>(), registry(), None)?;
-    let mut out = T::default();
-    out.try_apply(partial.as_ref()).ok()?;
-    Some(out)
+    crate::bsn::value::from_document(partial)
 }
 
 fn write_attrs<T: AttrSpec>(spec: &T, attrs: &mut Vec<(String, String)>) {
@@ -364,6 +361,8 @@ pub fn spec_attr_keys() -> &'static [&'static str] {
         keys.extend_from_slice(MusicLayerSpec::KEYS);
         keys.extend_from_slice(BiomeRegionSpec::KEYS);
         keys.extend_from_slice(FenceSpec::KEYS);
+        keys.extend_from_slice(BridgeSpec::KEYS);
+        keys.extend_from_slice(BuildingSpec::KEYS);
         keys
     })
 }
@@ -465,6 +464,8 @@ pub(crate) fn extract_node_specs(
         music_layer: read::<MusicLayerSpec>(ast, entity),
         biome: read::<BiomeRegionSpec>(ast, entity),
         fence: read::<FenceSpec>(ast, entity),
+        bridge: read::<BridgeSpec>(ast, entity),
+        building: read::<BuildingSpec>(ast, entity),
     }
 }
 
@@ -536,6 +537,12 @@ pub fn write_spec_attrs(specs: &NodeSpecs, attrs: &mut Vec<(String, String)>) {
     if let Some(spec) = &specs.fence {
         write_attrs(spec, attrs);
     }
+    if let Some(spec) = &specs.bridge {
+        write_attrs(spec, attrs);
+    }
+    if let Some(spec) = &specs.building {
+        write_attrs(spec, attrs);
+    }
     if let Some(props) = &specs.props {
         for (key, value) in props.to_attrs() {
             match attrs.iter_mut().find(|(k, _)| *k == key) {
@@ -599,8 +606,10 @@ pub fn lift_specs_skipping(
         take::<ModelLod>(attrs, &mut out, skip);
     }
     take::<FloraStation>(attrs, &mut out, skip);
-    // As chaves `fence-*` só existem na cerca: levanta em qualquer tag.
+    // As chaves `fence-*`, `bridge-*` e `building-*` só existem na cerca, na ponte e no edifício: levantam em qualquer tag.
     take::<FenceSpec>(attrs, &mut out, skip);
+    take::<BridgeSpec>(attrs, &mut out, skip);
+    take::<BuildingSpec>(attrs, &mut out, skip);
     take::<ScriptRef>(attrs, &mut out, skip);
     if !skip(CustomProperties::type_path())
         && let Some((props, keys)) = AuthoredProps::from_attrs(attrs)
