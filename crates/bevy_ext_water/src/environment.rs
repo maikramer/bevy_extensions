@@ -49,6 +49,18 @@ impl Default for WaterEnvironment {
 }
 
 impl WaterEnvironment {
+    /// Vertical displacement of the large waves at a world-space XZ point.
+    pub fn surface_offset(&self, point: Vec2, time: f32, depth: f32) -> f32 {
+        crate::mirror::surface_height_at(
+            point,
+            time,
+            self.wind,
+            self.wind_strength,
+            self.wave_amp,
+            depth,
+        )
+    }
+
     /// `(wind_x, wind_z, wind_strength, wave_amp)` — o packing do uniform.
     pub fn wind_params(&self) -> Vec4 {
         Vec4::new(self.wind[0], self.wind[1], self.wind_strength, self.wave_amp)

@@ -1254,7 +1254,7 @@ const WET_TOUCH_EPS: f32 = 0.02;
 /// real (m) — mais do que isto volta a faixa de leito seco.
 const WET_SMOOTH_RETREAT: f32 = 0.25;
 /// Amostras transversais da geometria molhada (área/perímetro).
-const WET_SECTION_SAMPLES: usize = 15;
+const WET_SECTION_SAMPLES: usize = bevy_ext_water::hydro::FLOW_LANES;
 /// Fração do raio de curvatura que o lado interior pode ocupar (secções
 /// vizinhas não se cruzam por dentro da curva).
 const WET_INNER_CURVE_FRAC: f32 = 0.85;
@@ -1275,6 +1275,17 @@ pub fn fill_river_section(
     spec: &RiverSpec,
     body: &mut WaterBody,
     others: &[WaterBody],
+) {
+    fill_river_section_with_bed(grid, spec, body, others, grid, None);
+}
+
+pub(crate) fn fill_river_section_with_bed(
+    grid: &BrushGrid,
+    spec: &RiverSpec,
+    body: &mut WaterBody,
+    others: &[WaterBody],
+    final_bed: &BrushGrid,
+    archive: Option<&mut crate::river_current::RiverCurrents>,
 ) {
     use bevy_ext_water::hydro::{RiverSection, SectionGeom, solve_hydro};
 
@@ -1408,6 +1419,7 @@ pub fn fill_river_section(
     }
 
     // Geometria molhada: profundidade real sobre a secção.
+    let mut lane_depths = Vec::with_capacity(n);
     let geoms: Vec<SectionGeom> = (0..n)
         .map(|i| {
             let st = stations[i];
@@ -1418,6 +1430,7 @@ pub fn fill_river_section(
             let width = l + r;
             let k = WET_SECTION_SAMPLES;
             let dx = width / (k - 1) as f32;
+            let mut depths = [0.; WET_SECTION_SAMPLES];
             let mut area = 0.0f32;
             let mut perimeter = 0.0f32;
             let mut max_depth = 0.0f32;
@@ -1431,6 +1444,11 @@ pub fn fill_river_section(
                 } else {
                     (surf - grid.sample(q.x, q.y)).clamp(0.0, 40.0)
                 };
+                depths[j] = if j == 0 || j + 1 == k {
+                    0.
+                } else {
+                    (surf - final_bed.sample(q.x, q.y)).clamp(0., 40.)
+                };
                 max_depth = max_depth.max(d);
                 if let Some(pd) = prev {
                     area += 0.5 * (pd + d) * dx;
@@ -1438,6 +1456,7 @@ pub fn fill_river_section(
                 }
                 prev = Some(d);
             }
+            lane_depths.push(depths);
             SectionGeom {
                 area,
                 width,
@@ -1477,11 +1496,16 @@ pub fn fill_river_section(
         );
     }
     body.section = RiverSection {
+        current: Vec::new(),
         wet_left: wet_l,
         wet_right: wet_r,
         open,
         hydro,
     };
+    match archive {
+        Some(archive) => archive.resolve(&mut body.section, &stations, &lane_depths),
+        None => body.section.bake_current(&stations, &lane_depths),
+    }
     // Casco O(1) das queries com a secção molhada (pode passar da nominal).
     body.hull = stations
         .iter()
@@ -1866,7 +1890,7 @@ pub struct WaterMeshData {
     pub uv_b: Vec<[f32; 2]>,
     /// Rio com secção molhada: `(bank_dist_m, froude, eddy, open_side)` por
     /// vértice (vai no `ATTRIBUTE_TANGENT`; o shader lê-o cru). Vazio = sem
-    /// secção (lagos, corpos antigos).
+    /// secção (lagos, corpos antigos). Cortina: (transversal_m, -2, t, tempo_de_voo_s).
     pub hydro: Vec<[f32; 4]>,
 }
 
@@ -1988,7 +2012,7 @@ fn is_ballistic_cascade(body: &WaterBody, c: &CascadeInfo, grid: Option<&BrushGr
         let mid = st0.lerp(st1, 0.5);
         let mid_arc_y = c.top_y - drop * (0.08 * 0.5 + 0.92 * 0.25);
         let ground = g.sample(mid.x, mid.y);
-        if mid_arc_y - ground > 1.5 {
+        if ground > mid_arc_y {
             return false;
         }
     }
@@ -2026,7 +2050,9 @@ pub fn river_water_mesh_dense_on_grid(
     let ballistic_cascades: Vec<&CascadeInfo> = body
         .cascades
         .iter()
-        .filter(|c| c.lip < n && c.base < n && c.base > c.lip && is_ballistic_cascade(body, c, grid))
+        .filter(|c| {
+            c.lip < n && c.base < n && c.base > c.lip && is_ballistic_cascade(body, c, grid)
+        })
         .collect();
 
     let cascade_at = |seg: usize| -> Option<&CascadeInfo> {
@@ -2038,6 +2064,8 @@ pub fn river_water_mesh_dense_on_grid(
 
     // Emit contiguous non-ballistic river reaches (including steep mountain
     // rapids/cascades that hug the channel bed and curves).
+    // Store the actual asymmetric bank rows so curtains meet both reaches on bends.
+    let mut bank_rows = vec![None; n];
     let mut reach_start: Option<usize> = None;
     for i in 0..=n {
         let is_seg_cascade = i + 1 < n && cascade_at(i).is_some();
@@ -2052,6 +2080,7 @@ pub fn river_water_mesh_dense_on_grid(
         let end_station = if i < n && is_seg_cascade { i } else { n - 1 };
         if let Some(start) = reach_start.take() {
             if end_station > start {
+                bank_rows[start] = Some(data.mesh.positions.len());
                 emit_dense_river_reach(
                     &mut data,
                     spec,
@@ -2062,6 +2091,7 @@ pub fn river_water_mesh_dense_on_grid(
                     murk,
                     mask_at,
                 );
+                bank_rows[end_station] = Some(data.mesh.positions.len() - CROSS_VERTS);
             }
         }
         // Wait until after the ballistic cascade ends to start the next reach at `c.base`.
@@ -2070,16 +2100,20 @@ pub fn river_water_mesh_dense_on_grid(
         }
     }
 
-    // Emit one smooth curved parabolic sheet per true ballistic cascade `[c.lip .. c.base]`.
-    for c in ballistic_cascades {
-        emit_curved_waterfall_sheet(&mut data, spec, body, c, CROSS_VERTS);
+    if !ballistic_cascades.is_empty() && data.hydro.is_empty() {
+        // Legacy reaches have no measured section. Keep their shader fallback.
+        data.hydro
+            .resize(data.mesh.positions.len(), [99.0, -1.0, 0.0, 0.0]);
     }
-
-    // As cortinas não têm secção: completam o atributo com o neutro (os
-    // troços emitem-no sempre que o corpo tem secção, por isso o prefixo
-    // está alinhado com as posições).
-    if !data.hydro.is_empty() {
-        data.hydro.resize(data.mesh.positions.len(), HYDRO_NEUTRAL);
+    for c in ballistic_cascades {
+        emit_curved_waterfall_sheet(
+            &mut data,
+            spec,
+            body,
+            c,
+            CROSS_VERTS,
+            [bank_rows[c.lip], bank_rows[c.base]],
+        );
     }
 
     data
@@ -2111,7 +2145,10 @@ fn emit_dense_river_reach(
         return;
     }
     struct Sample {
+        segment: usize,
+        t: f32,
         pos: Vec2,
+        dir: Vec2,
         y: f32,
         half: f32,
         depth: f32,
@@ -2127,6 +2164,12 @@ fn emit_dense_river_reach(
         let b = body.stations[i + 1];
         let p0 = body.stations[i.saturating_sub(1).max(s0)];
         let p3 = body.stations[(i + 2).min(s1)];
+        // Use the same station frames that measured the bank widths. Taking
+        // the tangent of each tiny spline substep concentrates a whole turn at
+        // one row and folds wide banks back over the surface.
+        let forward = (b - a).normalize_or(Vec2::X);
+        let dir_a = (b - p0).normalize_or(forward);
+        let dir_b = (p3 - a).normalize_or(forward);
         let seg_len = a.distance(b).max(0.05);
         let ya = body.surface_y.get(i).copied().unwrap_or(body.water_y);
         let yb = body.surface_y.get(i + 1).copied().unwrap_or(body.water_y);
@@ -2181,7 +2224,9 @@ fn emit_dense_river_reach(
                 (l, r, open, h)
             });
             samples.push(Sample {
+                segment: i, t,
                 pos,
+                dir: dir_a.lerp(dir_b, t).normalize_or(forward),
                 y,
                 half: ha + (hb - ha) * t,
                 depth: da + (db - da) * t,
@@ -2196,7 +2241,7 @@ fn emit_dense_river_reach(
     for (idx, s) in samples.iter().enumerate() {
         let prev = &samples[idx.saturating_sub(1)];
         let next = &samples[(idx + 1).min(m - 1)];
-        let dir = (next.pos - prev.pos).normalize_or_zero();
+        let dir = s.dir;
         let perp = Vec2::new(-dir.y, dir.x);
         // True geometric surface normal following longitudinal slope so Fresnel,
         // lighting, and whitewater rapids read accurately on mountain streams.
@@ -2217,7 +2262,7 @@ fn emit_dense_river_reach(
         // DEPTH_PREPASS cuts a seamless shoreline with zero floating gap. On any side
         // where terrain drops below the water (open hillside / confluence), do not
         // overhang into thin air.
-        let (left_ext, right_ext) = if let Some((wl, wr, open, _)) = s.wet {
+        let (mut left_ext, mut right_ext) = if let Some((wl, wr, open, _)) = s.wet {
             // Secção molhada: cada lado vai até ONDE A LÂMINA TOCA o terreno
             // + uma saia curta enterrada (o DEPTH_PREPASS corta a linha de
             // costa sem fenda). Um lado aberto não tem chão para enterrar.
@@ -2246,6 +2291,21 @@ fn emit_dense_river_reach(
             (s.half, s.half)
         };
 
+        // Cross sections are rays on either side of the centreline. On the
+        // inside of a tight bend, terminate each ray before it intersects
+        // either adjacent row, including the part of the skirt below ground.
+        for neighbor in [prev, next] {
+            let other_perp = Vec2::new(-neighbor.dir.y, neighbor.dir.x);
+            let det = perp.perp_dot(other_perp);
+            if det.abs() > 1e-6 {
+                let hit = (neighbor.pos - s.pos).perp_dot(other_perp) / det;
+                if hit > 0.0 {
+                    right_ext = right_ext.min(hit * 0.98);
+                } else {
+                    left_ext = left_ext.min(-hit * 0.98);
+                }
+            }
+        }
         for c in 0..cross_verts {
             let v = c as f32 / (cross_verts - 1) as f32;
             let mut lateral = v * 2.0 - 1.0; // -1..+1
@@ -2295,11 +2355,15 @@ fn emit_dense_river_reach(
                         half_side,
                         channel_depth,
                     );
-                    data.uv_b.push([fs.flow.x, fs.flow.y]);
+                    let flow = body
+                        .section
+                        .sample_current(s.segment, s.t, offset)
+                        .map_or(fs.flow, |v| Vec2::new(v.y, v.z));
+                    data.uv_b.push(flow.to_array());
                     let bit = if lateral < 0.0 { 1 } else { 2 };
                     data.hydro.push([
                         fs.bank_dist,
-                        fs.froude,
+                        flow.length() / (9.81 * channel_depth.max(0.05)).sqrt(),
                         fs.eddy,
                         if open & bit != 0 { 1.0 } else { 0.0 },
                     ]);
@@ -2332,79 +2396,75 @@ fn emit_curved_waterfall_sheet(
     body: &WaterBody,
     c: &CascadeInfo,
     cross_verts: usize,
+    bank_rows: [Option<usize>; 2],
 ) {
-    let st0 = body.stations[c.lip];
-    let st1 = body.stations[c.base];
-    let fallback_dir = body
-        .stations
-        .get(c.lip + 1)
-        .map(|s| (*s - st0).normalize_or_zero())
-        .filter(|d| d.length_squared() > 1e-4)
-        .unwrap_or(Vec2::X);
-    let raw_span = st1 - st0;
-    let span_len = raw_span.length();
-    let dir = if span_len > 1e-3 {
-        raw_span / span_len
-    } else {
-        fallback_dir
-    };
+    use bevy::math::Vec3;
+
+    let lip = body.stations[c.lip];
+    let toe = body.stations[c.base];
+    let dir = (toe - lip).normalize_or(Vec2::X);
     let perp = Vec2::new(-dir.y, dir.x);
-
-    let top_y = c.top_y;
-    let bot_y = c.bot_y;
-    let drop = (top_y - bot_y).max(0.25);
-    let drop_rows = ((drop / 0.55).ceil() as usize).clamp(8, 28);
-
-    let lip_half = body.half_width_at(c.lip);
-    let base_half = body.half_width_at(c.base);
-    let curtain_flare = if c.waterfall { WATERFALL_CURTAIN } else { 1.08 };
-    let face_depth = body.depth_at(c.base, spec.depth);
-    let lean = if c.wall {
-        1.2
-    } else {
-        (span_len * 0.35).min(1.4)
-    };
-
-    let arc_pos = |t: f32| -> (Vec2, f32, f32) {
-        // Ballistic advance: jets forward off the brow before gravity bends it down.
-        let adv = 1.0 - (1.0 - t).powf(1.45);
-        let bow = 4.0 * t * (1.0 - t) * lean * 0.35;
-        let center = st0 + dir * (span_len * adv + bow);
-        let y = top_y - drop * (0.08 * t + 0.92 * t * t);
-        let half = (lip_half + (base_half - lip_half) * t)
-            * (1.0 + (curtain_flare - 1.0) * smoothstep01(t));
-        (center, y, half)
-    };
-
+    let drop = (c.top_y - c.bot_y).max(0.25);
+    let flight = (2.0 * drop / 9.81).sqrt();
+    let drop_rows = ((drop / 0.4).ceil() as usize).clamp(10, 48);
     let base_vertex = data.mesh.positions.len() as u32;
+    let depth = body.depth_at(c.base, spec.depth);
     for r in 0..=drop_rows {
         let t = r as f32 / drop_rows as f32;
-        let t_prev = (t - 0.02).max(0.0);
-        let t_next = (t + 0.02).min(1.0);
-        let (p_prev, y_prev, _) = arc_pos(t_prev);
-        let (p_next, y_next, _) = arc_pos(t_next);
-        let (center, y, half) = arc_pos(t);
-
-        let tang = bevy::math::Vec3::new(p_next.x - p_prev.x, y_next - y_prev, p_next.y - p_prev.y)
-            .normalize_or_zero();
-        let across = bevy::math::Vec3::new(perp.x, 0.0, perp.y);
-        // Outward face normal (pointing downstream & slightly upward over the brow).
-        let normal = across
-            .cross(tang)
-            .normalize_or(bevy::math::Vec3::new(dir.x, 0.25, dir.y).normalize());
-        let flow_speed = 5.8 + 2.8 * t;
+        let free = 4.0 * t * (1.0 - t);
+        let crest = 1.0 - smoothstep01((t * flight / 0.40).clamp(0.0, 1.0));
         for col in 0..cross_verts {
-            let v = col as f32 / (cross_verts - 1) as f32;
-            let lateral = v * 2.0 - 1.0;
-            let p = center + perp * (half * lateral);
-            let edge_mask = 1.0 - smoothstep01(((lateral.abs() - 0.84) / 0.16).clamp(0.0, 1.0));
-            data.mesh.positions.push([p.x, y, p.y]);
-            data.mesh.normals.push([normal.x, normal.y, normal.z]);
-            data.mesh.uvs.push([spec.opacity, face_depth]);
+            let lateral = 2.0 * col as f32 / (cross_verts - 1) as f32 - 1.0;
+            let edge = |row: Option<usize>, station, axis: Vec2| match row {
+                Some(i) => {
+                    let [x, _, z] = data.mesh.positions[i + col];
+                    Vec2::new(x, z)
+                }
+                None => axis + perp * lateral * body.half_width_at(station),
+            };
+            let a = edge(bank_rows[0], c.lip, lip);
+            let b = edge(bank_rows[1], c.base, toe);
+            let cross_m = (a - lip).dot(perp);
+            // Individual tongues leave the rock at slightly different speeds.
+            // All displacements taper to zero at the shared rows.
+            let flute = (cross_m * 2.8).sin() * 0.08 + (cross_m * 1.3).sin() * 0.12;
+            let p = a.lerp(b, t) + free * (dir * (0.28 + flute) + perp * lateral * 0.18);
+            let y = c.top_y - drop * (0.08 * t + 0.92 * t * t);
+            let alpha = 1.0 - smoothstep01(((lateral.abs() - 0.86) / 0.14).clamp(0.0, 1.0));
+            // Carry the incoming cross-section around the lip. Wave lift,
+            // absorption and shoreline feathering must agree at the shared row.
+            let upstream = bank_rows[0].map(|row| row + col);
+            let bed = upstream.map_or(depth, |i| data.mesh.uvs[i][1]);
+            let lip_alpha = upstream.map_or(alpha, |i| data.mesh.colors[i][3]);
+            let lip_y = upstream.map_or(c.top_y, |i| data.mesh.positions[i][1]);
+            data.mesh.positions.push([p.x, y + (lip_y - c.top_y) * crest, p.y]);
+            data.mesh.uvs.push([spec.opacity, depth + (bed - depth) * crest]);
+            let opacity = alpha + (lip_alpha - alpha) * crest;
             data.mesh
                 .colors
-                .push([spec.color[0], spec.color[1], spec.color[2], edge_mask]);
-            data.uv_b.push([dir.x * flow_speed, dir.y * flow_speed]);
+                .push([spec.color[0], spec.color[1], spec.color[2], opacity]);
+            let speed = 5.8 + 2.8 * t;
+            let jet = dir * speed;
+            let incoming = upstream.map_or(jet, |i| Vec2::from_array(data.uv_b[i]));
+            data.uv_b.push(jet.lerp(incoming, crest).to_array());
+            // Negative Froude distinguishes the sheet from wetted sections.
+            data.hydro.push([cross_m, -2.0, t, flight * t]);
+        }
+    }
+
+    // Geometric normals follow the ribbed face even on an oblique ledge.
+    let point = |row: usize, col: usize| {
+        Vec3::from_array(data.mesh.positions[base_vertex as usize + row * cross_verts + col])
+    };
+    for row in 0..=drop_rows {
+        let blend = smoothstep01((row as f32 / drop_rows as f32 * flight / 0.40).clamp(0.0, 1.0));
+        for col in 0..cross_verts {
+            let across =
+                point(row, (col + 1).min(cross_verts - 1)) - point(row, col.saturating_sub(1));
+            let down = point((row + 1).min(drop_rows), col) - point(row.saturating_sub(1), col);
+            let face = across.cross(down).normalize_or(Vec3::Y);
+            let upstream = bank_rows[0].map_or(face, |i| Vec3::from_array(data.mesh.normals[i + col]));
+            data.mesh.normals.push(upstream.lerp(face, blend).normalize_or(face).to_array());
         }
     }
 
@@ -2440,6 +2500,8 @@ impl bevy_ext_water::WaterSource for crate::runtime::TerrainRuntime {
     fn bed_y(&self, x: f32, z: f32) -> Option<f32> {
         self.in_field(x, z).then(|| self.sample(x, z))
     }
+
+    fn detail_radius(&self) -> f32 { self.spec.lod_distance() }
 
     fn signature(&self) -> u64 {
         bevy_ext_water::waves::bodies_signature(&self.water)
@@ -4202,6 +4264,44 @@ mod tests {
     }
 
     #[test]
+    fn dense_waterfall_joins_both_banks_above_an_open_pool() {
+        let mut grid = flat_grid();
+        let spec = RiverSpec {
+            path: vec![Vec2::new(-24.0, -5.0), Vec2::ZERO, Vec2::new(18.0, 14.0)],
+            ..river_spec()
+        };
+        let hint = FallHint { at: Vec2::ZERO, min_drop: 5.0 };
+        let body = carve_river_with_falls(&mut grid, &spec, 0, &[], &[hint]).unwrap();
+        let pool = BrushGrid::new(vec![0; 96 * 96], 96, 96, 96.0, 50.0, 0.0).unwrap();
+        let data = river_water_mesh_dense_on_grid(&spec, &body, Some(&pool));
+        assert_eq!(data.hydro.len(), data.mesh.positions.len());
+        let first_sheet = data.hydro.iter().position(|row| row[1] == -2.0).unwrap();
+        let reaches = &data.mesh.positions[..first_sheet];
+        // The vertex shader displaces the lip using the same inputs as the
+        // flowing river. A mere position match leaves a seam once waves move.
+        for (i, h) in data.hydro.iter().enumerate().filter(|(_, h)| h[1] == -2.0 && h[2] == 0.0) {
+            let p = bevy::math::Vec3::from_array(data.mesh.positions[i]);
+            let j = reaches.iter().position(|q| p.distance_squared((*q).into()) < 1e-8).unwrap();
+            assert!((data.mesh.uvs[i][1] - data.mesh.uvs[j][1]).abs() < 1e-5);
+            assert!((data.mesh.colors[i][3] - data.mesh.colors[j][3]).abs() < 1e-5);
+            assert!(Vec2::from_array(data.uv_b[i]).distance(Vec2::from_array(data.uv_b[j])) < 1e-5);
+            assert!(bevy::math::Vec3::from_array(data.mesh.normals[i])
+                .dot(data.mesh.normals[j].into()) > 0.9999);
+            assert_eq!(h[3], 0.0);
+        }
+        for end in [0.0, 1.0] {
+            let edge: Vec<_> = data.hydro.iter().zip(&data.mesh.positions)
+                .filter(|(h, _)| h[1] == -2.0 && h[2] == end)
+                .map(|(_, p)| bevy::math::Vec3::from_array(*p))
+                .collect();
+            assert!(edge.len() > 2);
+            for p in edge {
+                assert!(reaches.iter().any(|q| p.distance_squared((*q).into()) < 1e-8));
+            }
+        }
+    }
+
+    #[test]
     fn test_dense_river_on_grid_follows_steep_slope_without_floating_sheet() {
         // Steep mountain hill sloping down along +X (drop ~20 m over 45 m).
         let mut grid = flat_grid();
@@ -4413,6 +4513,34 @@ mod tests {
                 "secções {i} e {} cruzam-se",
                 i + 1
             );
+        }
+    }
+
+    #[test]
+    fn wide_river_skirts_stay_front_facing_through_opposing_bends() {
+        let mut grid = flat_grid();
+        let spec = RiverSpec {
+            path: vec![
+                Vec2::new(-33.0, -15.0),
+                Vec2::new(-12.0, -15.0),
+                Vec2::new(-4.0, -4.0),
+                Vec2::new(4.0, 13.0),
+                Vec2::new(30.0, 13.0),
+            ],
+            width: 22.0,
+            depth: 2.8,
+            ..straight_river_spec()
+        };
+        let mut body = carve_river(&mut grid, &spec, 0, &[]).unwrap();
+        fill_river_section(&grid, &spec, &mut body, &[]);
+        let data = river_water_mesh_dense_on_grid(&spec, &body, Some(&grid));
+        assert!(!data.mesh.indices.is_empty());
+        for &[a, b, c] in data.mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = [a, b, c].map(|i| {
+                let [x, _, z] = data.mesh.positions[i as usize];
+                Vec2::new(x, z)
+            });
+            assert!((b - a).perp_dot(c - a) < 0.0, "folded river at {a:?}");
         }
     }
 

@@ -1,11 +1,5 @@
-//! Instrumentação de profiling do terreno — cópia local do contrato
-//! `viber::profiler::{Group, timed}`.
-//!
-//! TODO(viber-exit): o `timed` real do monólito alimenta as tabelas do
-//! profiler (`TimingStats` por [`Group`]); aqui é um passe-travessia — a API
-//! e os pontos de instrumentação mantêm-se, os números não chegam às tabs
-//! até o Viber pontuar (ou adotar esta crate e re-registar os sistemas
-//! com o `timed` dele por cima).
+//! Instrumentação de profiling do terreno — contrato `viber::profiler::{Group, timed}`
+//! somado à macro [`terrain_profile_span!`] (porte de `voxel-framework/src/profile.rs`).
 
 use bevy::ecs::system::{IntoSystem, SystemInput};
 
@@ -17,8 +11,22 @@ pub enum Group {
     Terrain,
 }
 
+/// Abre uma sonda de profiling (`bevy_ext_core::perf_probe::Probe`) e, quando
+/// a feature `tracing` está ativa, também um span `tracing::info_span!`.
+///
+/// Sem a feature `tracing`, o braço tracing compila para nada (zero overhead).
+#[macro_export]
+macro_rules! terrain_profile_span {
+    ($name:expr) => {
+        let _terrain_perf_probe = bevy_ext_core::perf_probe::Probe::new($name);
+        #[cfg(feature = "tracing")]
+        let _terrain_tracing_span = ::tracing::info_span!($name).entered();
+    };
+}
+
 /// Embrulha um sistema com a instrumentação do grupo. Passe-travessia: o
-/// sistema entra e sai igual (ver TODO no módulo).
+/// sistema entra e sai igual; os hot paths internos emitem sondas via
+/// [`terrain_profile_span!`].
 pub fn timed<I, O, M, S>(group: Group, system: S) -> impl IntoSystem<I, O, M>
 where
     I: SystemInput,

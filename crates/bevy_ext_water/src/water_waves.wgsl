@@ -16,7 +16,7 @@ struct WaveSimUniforms {
     shift_dt_time: vec4<f32>,
     // x = rain_intensity, y = wind_x, z = wind_z, w = impulse_count
     env_count: vec4<f32>,
-    // x = calibrated restoring coeff g_eff, yzw = reserved
+    // x = dispersive restoring coefficient; yz = LOD focus XZ, w = detail radius (m)
     physics: vec4<f32>,
     // Symmetric quadrant |dx|<=5, |dz|<=5 of 11x11 dispersive Hankel kernel (36 floats)
     kernel: array<vec4<f32>, 9>,
@@ -101,9 +101,20 @@ fn step_sim(
     let texel_m = sim.origin_size.w;
     let world_xz = sim.origin_size.xy + (vec2<f32>(f32(gx), f32(gz)) + vec2<f32>(0.5)) * texel_m;
     let uv = (vec2<f32>(f32(gx), f32(gz)) + vec2<f32>(0.5)) / f32(GRID_U);
+    let lod_distance = distance(world_xz, sim.physics.yz);
+    if lod_distance >= sim.physics.w {
+        state_out[idx] = vec4<f32>(0.0);
+        return;
+    }
     let domain = textureSampleLevel(domain_tex, domain_sampler, uv, 0.0);
 
     let depth_m = max(domain.x, 0.0);
+    // Land cells cannot store a free-surface perturbation. Clear both time
+    // levels when the rolling window brings a formerly wet cell onto land.
+    if depth_m <= 0.0 {
+        state_out[idx] = vec4<f32>(0.0);
+        return;
+    }
     let flow = domain.yz;
     let plunge = clamp(domain.w, 0.0, 1.0);
     let dt = clamp(sim.shift_dt_time.z, 0.001, 0.025);
@@ -143,25 +154,15 @@ fn step_sim(
 
     // Boundary-layer bank friction: current decelerates near shallow beds and riverbanks,
     // deflects along bank walls, and sheds tiny shoreline shear ripples.
-    let bed_flow_drag = smoothstep(0.02, 0.48, depth_m);
-    let bank_flow_drag = 0.24 + 0.76 * smoothstep(0.02, 0.78, min_nb_depth);
-    let flow_raw_sq = dot(flow, flow);
-    var flow_eff = flow * (bed_flow_drag * bank_flow_drag);
-    if shore_slope > 1e-3 && flow_raw_sq > 1e-4 {
-        let n_in = grad_depth / shore_slope;
-        let t_bank = vec2<f32>(-n_in.y, n_in.x);
-        let v_n = dot(flow_eff, n_in);
-        let v_t = dot(flow_eff, t_bank);
-        let deflected_n = select(v_n, v_n * (1.0 - 0.65 * shore_prox), v_n < 0.0);
-        let eddy_wobble = sin(dot(world_xz, t_bank) * 2.1 - time * (1.4 + sqrt(flow_raw_sq)))
-            * (0.12 * shore_prox * sqrt(flow_raw_sq));
-        flow_eff = n_in * deflected_n + t_bank * (v_t * (1.0 - 0.36 * shore_prox) + eddy_wobble);
-    }
-
+    // The baked bed friction, lateral transport, and obstacle deflection
+    // are already in the same velocity sampled by swimmers and boats.
+    let flow_eff = flow;
     // 11x11 dispersive vertical derivative convolution V = G * h.
     var v_conv = 0.0;
     let tx = i32(lid.x) + KERNEL_R;
     let tz = i32(lid.y) + KERNEL_R;
+    let shallow = 1.0 - smoothstep(0.8, 1.6, depth_m);
+    if shallow < 1.0 {
     for (var dz: i32 = -KERNEL_R; dz <= KERNEL_R; dz = dz + 1) {
         let az = u32(abs(dz));
         let row_off = (tz + dz) * i32(TILE_DIM);
@@ -171,6 +172,8 @@ fn step_sim(
             let weight = sim.kernel[w_idx >> 2u][w_idx & 3u];
             v_conv += weight * tile_h[u32(row_off + tx + dx)];
         }
+    }
+
     }
 
     // Semi-Lagrangian river advection only when local flow speed is nonzero so
@@ -210,7 +213,23 @@ fn step_sim(
     let a_dt = 0.5 * alpha * dt;
     let shoal_gain = 1.0 + 0.18 * shore_prox * smoothstep(0.05, 0.35, depth_m) + 0.34 * obs_wall_band;
     let g_eff = sim.physics.x * depth_speed * shoal_gain;
-    var h_next = (2.0 * h_curr - (1.0 - a_dt) * h_prev - g_eff * dt * dt * v_conv) / (1.0 + a_dt);
+    // Linear shallow-water waves on the advected equilibrium:
+    // eta_tt = g div(H grad eta). Face flux vanishes at a dry bank.
+    var acceleration = -g_eff * v_conv;
+    if shallow > 0.0 {
+        let c = u32(tz * i32(TILE_DIM) + tx);
+        let h = tile_h[c];
+        let spacing = vec2<f32>(1.0 / f32(GRID_U), 0.0);
+        let face_depth = max(vec4<f32>(0.0), min(vec4<f32>(depth_m),vec4<f32>(
+            textureSampleLevel(domain_tex,domain_sampler,uv+spacing.xy,0.0).x,
+            textureSampleLevel(domain_tex,domain_sampler,uv-spacing.xy,0.0).x,
+            textureSampleLevel(domain_tex,domain_sampler,uv+spacing.yx,0.0).x,
+            textureSampleLevel(domain_tex,domain_sampler,uv-spacing.yx,0.0).x)));
+        let heights = vec4<f32>(tile_h[c+1u],tile_h[c-1u],tile_h[c+TILE_DIM],tile_h[c-TILE_DIM]);
+        let gravity_flux = 9.81 * dot(face_depth, heights-h) / (texel_m*texel_m);
+        acceleration = mix(acceleration, gravity_flux, shallow);
+    }
+    var h_next = (2.0*h_curr-(1.0-a_dt)*h_prev+dt*dt*acceleration)/(1.0+a_dt);
 
     // Bow wave pile-up & shoulder capillary radiation where stream hits solid obstacles.
     if obs_has > 0.5 && wet > 0.04 && (obs_impact > 0.06 || obs_graze > 0.14) {
@@ -250,14 +269,15 @@ fn step_sim(
                 let cavity = (1.0 - 0.82 * u2) * exp(-u2 * 1.32);
                 h_next -= strength * 1.15 * cavity;
                 let r_norm = sqrt(u2);
-                let crown_ring = exp(-pow((r_norm - 0.62) / 0.20, 2.0));
+                let crown_offset = (r_norm - 0.62) / 0.20;
+                let crown_ring = exp(-(crown_offset * crown_offset));
                 let inner_faint = exp(-u2 * 2.2) * 0.16;
                 impulse_foam += imp.params.z * (crown_ring * 0.92 * shallow_ring_boost + inner_faint * depth_regime_deep);
             }
         } else {
             // Directional moving wader / swimmer Kelvin dipole: bow rise + stern trough + crisp wake trail.
             let spd = length(imp.pos_vel.zw);
-            let dir = select(vec2<f32>(1.0, 0.0), imp.pos_vel.zw / spd, spd > 1e-3);
+            let dir = select(vec2<f32>(1.0, 0.0), imp.pos_vel.zw / max(spd, 1e-3), spd > 1e-3);
             let perp = vec2<f32>(-dir.y, dir.x);
             let rel = world_xz - imp.pos_vel.xy;
             let off = dir * (radius * 0.52);
@@ -284,7 +304,10 @@ fn step_sim(
         let n1 = sin(world_xz.x * 2.3 + time * 11.0) * cos(world_xz.y * 2.1 - time * 9.5);
         let n2 = hash12(floor(world_xz * 2.0) + vec2<f32>(tick * 0.37, tick * 0.71)) - 0.5;
         h_next += plunge * (0.045 * n1 + 0.065 * n2) * dt * 60.0;
-        impulse_foam = max(impulse_foam, plunge * (0.58 + 0.35 * (n1 * 0.5 + 0.5)));
+        // Entrain bubbles over time. Advection carries the existing foam
+        // downstream and decay lets it clear when the current leaves the pool.
+        let aeration = plunge * (2.8 + 1.6 * (n1 * 0.5 + 0.5));
+        impulse_foam += (1.0 - foam) * (1.0 - exp(-aeration * dt));
     }
 
     // Live raindrop micro-crater impulses over open wet surfaces (subtler in very shallow puddles).

@@ -140,21 +140,20 @@ fn refine_enabled() -> bool {
     *ENABLED.get_or_init(|| bevy_ext_core::envs::var_lossy("VOXEL_REFINE").as_deref() == Some("1"))
 }
 
-/// A coluna `coords` refina? Gate ON, ao LOD 0, TODOS os vizinhos também ao
-/// LOD 0 (um refinado ao lado de um LOD 1 dava 4:1 — a ponte de transição
-/// do transvoxel só sabe 2:1) e o retângulo do chunk toca a bounding XZ dos
-/// mods (query aos buckets do [`ModIndex`]; mundo sem mods devolve vazio
-/// logo). Precisa do [`LodField`] porque a condição dos VIZINHOS é avaliada
-/// na vizinhança DELES — ver [`refined_neighbours`].
-pub(crate) fn column_refines(
+fn refine_active(override_opt: Option<bool>) -> bool {
+    override_opt.unwrap_or_else(refine_enabled)
+}
+
+pub(crate) fn column_refines_with(
     lod_field: &super::super::plugin::LodField,
     field: &VoxelField,
     spec: &TerrainSpec,
     chunk_edge: f32,
     lod: u8,
     coords: UVec2,
+    refine_override: Option<bool>,
 ) -> bool {
-    if !refine_enabled() || lod != 0 {
+    if !refine_active(refine_override) || lod != 0 {
         return false;
     }
     let n = lod_field.neighbours(coords);
@@ -185,19 +184,31 @@ pub(crate) fn refined_neighbours(
     chunk_edge: f32,
     coords: UVec2,
 ) -> [bool; 4] {
+    refined_neighbours_with(lod_field, field, spec, chunk_edge, coords, None)
+}
+
+pub(crate) fn refined_neighbours_with(
+    lod_field: &super::super::plugin::LodField,
+    field: &VoxelField,
+    spec: &TerrainSpec,
+    chunk_edge: f32,
+    coords: UVec2,
+    refine_override: Option<bool>,
+) -> [bool; 4] {
     std::array::from_fn(|i| {
         let (dx, dz) = side_delta(i);
         let nc = UVec2::new(
             (coords.x as i64 + dx).max(0) as u32,
             (coords.y as i64 + dz).max(0) as u32,
         );
-        column_refines(
+        column_refines_with(
             lod_field,
             field,
             spec,
             chunk_edge,
             lod_field.get(nc).unwrap_or(NO_NEIGHBOUR),
             nc,
+            refine_override,
         )
     })
 }
@@ -240,6 +251,34 @@ pub fn column_boxes(
     neighbour_lods: [u8; 4],
     neighbour_refined: [bool; 4],
 ) -> Vec<VoxelBoxSpec> {
+    column_boxes_with_refine(
+        spec,
+        base,
+        field,
+        chunk_edge,
+        lod0_cell,
+        lod,
+        coords,
+        neighbour_lods,
+        neighbour_refined,
+        None,
+    )
+}
+
+/// Variante de [`column_boxes`] com override explícito de `VOXEL_REFINE`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn column_boxes_with_refine(
+    spec: &TerrainSpec,
+    base: &dyn HeightField,
+    field: &VoxelField,
+    chunk_edge: f32,
+    lod0_cell: f32,
+    lod: u8,
+    coords: UVec2,
+    neighbour_lods: [u8; 4],
+    neighbour_refined: [bool; 4],
+    refine_override: Option<bool>,
+) -> Vec<VoxelBoxSpec> {
     let shape = lod_shape(lod0_cell, chunk_edge, lod);
     let extent = chunk_edge / shape.per_edge as f32;
     let voxel_size = extent / shape.cells as f32;
@@ -260,7 +299,7 @@ pub fn column_boxes(
     // "meio-nível"), e o teto de 2:1 mantém-se por construção (refinar
     // exige vizinhos a LOD 0, logo um refinado nunca encosta a um LOD 1).
     let self_refines = lod == 0
-        && refine_enabled()
+        && refine_active(refine_override)
         && neighbour_lods.iter().all(|&l| l == 0 || l == NO_NEIGHBOUR)
         && {
             let mods_y = field.index().bounds();
@@ -332,13 +371,38 @@ pub fn column_boxes(
     boxes
 }
 
-/// Mesa UMA caixa da coluna (SDF → transvoxel → buffers).
-pub fn build_box_mesh(
+/// Preenche a grelha 2D XZ (`-1..=cells+1`) com alturas da `base` para uma
+/// pilha horizontal de caixas. Reutilizada entre caixas verticais (`iy`) da
+/// mesma pilha `(ix, iz)` em [`build_column_payload`], evitando reavaliar o
+/// Catmull-Rom 2D do `BrushGrid` para cada camada vertical.
+fn sample_ground_xz(
+    base: &dyn HeightField,
+    origin_x: f32,
+    origin_z: f32,
+    cell: f32,
+    cells: usize,
+    out: &mut Vec<f32>,
+) {
+    let pts = cells + 3;
+    out.resize(pts * pts, 0.0);
+    for iz in 0..pts {
+        let z = origin_z + (iz as isize - 1) as f32 * cell;
+        let row = &mut out[iz * pts..(iz + 1) * pts];
+        for (ix, slot) in row.iter_mut().enumerate() {
+            let x = origin_x + (ix as isize - 1) as f32 * cell;
+            *slot = base.sample(x, z);
+        }
+    }
+}
+
+/// Mesa UMA caixa da coluna reutilizando um slice `ground_xz` já pré-amostrado.
+pub(crate) fn build_box_mesh_with_ground(
     spec: &TerrainSpec,
     base: &dyn HeightField,
     field: &VoxelField,
     b: &VoxelBoxSpec,
     uses_layer_material: bool,
+    ground_xz: &[f32],
 ) -> Option<super::super::mesh::ChunkMeshData> {
     let params = VoxelChunkParams {
         origin: b.origin,
@@ -355,17 +419,6 @@ pub fn build_box_mesh(
     };
     let cell = b.voxel_size;
     let pts = b.cells + 3;
-    // Pré-amostra a grelha 2D XZ (`-1..=cells+1`) UMA vez por coluna (ix, iz)
-    // em vez de reavaliar o Catmull-Rom 2D do `BrushGrid` `cells + 3` vezes
-    // na vertical para o mesmo (x, z).
-    let mut ground_xz = vec![0.0f32; pts * pts];
-    for iz in 0..pts {
-        let z = b.origin.z + (iz as isize - 1) as f32 * cell;
-        for ix in 0..pts {
-            let x = b.origin.x + (ix as isize - 1) as f32 * cell;
-            ground_xz[iz * pts + ix] = base.sample(x, z);
-        }
-    }
     let pad = Vec3::splat(cell * 1.5);
     let expanded = Bounds3::from_corners(b.origin - pad, b.origin + Vec3::splat(b.extent) + pad);
     let all_mods = field.mods();
@@ -415,12 +468,139 @@ pub fn build_box_mesh(
         }
         d
     };
-    build_voxel_mesh_grid(&ground_xz, &box_mods, &density, &params)
+    build_voxel_mesh_grid(ground_xz, &box_mods, &density, &params)
+}
+
+/// Mesa UMA caixa da coluna (SDF → transvoxel → buffers).
+pub fn build_box_mesh(
+    spec: &TerrainSpec,
+    base: &dyn HeightField,
+    field: &VoxelField,
+    b: &VoxelBoxSpec,
+    uses_layer_material: bool,
+) -> Option<super::super::mesh::ChunkMeshData> {
+    std::thread_local! {
+        static GROUND_XZ_SCRATCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    GROUND_XZ_SCRATCH.with(|cell_buf| {
+        let mut ground_xz = cell_buf.borrow_mut();
+        sample_ground_xz(
+            base,
+            b.origin.x,
+            b.origin.z,
+            b.voxel_size,
+            b.cells,
+            &mut ground_xz,
+        );
+        build_box_mesh_with_ground(spec, base, field, b, uses_layer_material, &ground_xz)
+    })
+}
+
+/// Resultado completo de uma coluna construída fora do ECS (worker do
+/// `AsyncComputeTaskPool`): caixas Transvoxel já com cores de falésia (`R/A`)
+/// e exposição de edições (`G`) assadas, mais o colisor trimesh Avian pronto.
+pub(crate) struct BuiltColumnPayload {
+    pub boxes: Vec<(VoxelBoxSpec, super::super::mesh::ChunkMeshData)>,
+    pub collider: Option<avian3d::prelude::Collider>,
+    pub baked_collision: bool,
+    pub cliff_baked: bool,
+}
+
+/// Constrói todos os buffers CPU (malhas Transvoxel, cores de falésia,
+/// exposição de edições vivas e trimesh Avian) de UMA coluna fora da main thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_column_payload(
+    spec: &TerrainSpec,
+    grid: &BrushGrid,
+    deltas: &super::super::delta::DeltaGrid,
+    field: &VoxelField,
+    cliff_mask: Option<&super::super::cliffs::CliffMask>,
+    edge: f32,
+    lod0_cell: f32,
+    lod: u8,
+    coords: UVec2,
+    neighbour_lods: [u8; 4],
+    neighbour_refined: [bool; 4],
+    uses_layer_material: bool,
+    bake_collision: bool,
+    refine_override: Option<bool>,
+) -> BuiltColumnPayload {
+    crate::terrain_profile_span!("terrain.worker_column_build");
+    let base = super::super::delta::EditedBase { grid, deltas };
+    let specs = column_boxes_with_refine(
+        spec,
+        &base,
+        field,
+        edge,
+        lod0_cell,
+        lod,
+        coords,
+        neighbour_lods,
+        neighbour_refined,
+        refine_override,
+    );
+    let mut boxes = Vec::with_capacity(specs.len());
+    let mut bake = crate::host::ColumnColliderBake::new();
+    let cliff_baked = uses_layer_material && cliff_mask.is_some();
+    // Caixas da mesma pilha horizontal `(pos.x, pos.z, cells)` são consecutivas
+    // em `specs`: amostra `ground_xz` UMA única vez por pilha e reutiliza em
+    // todas as fatias verticais `iy` (2×–6× menos Catmull-Rom em encostas/falésias).
+    let mut ground_xz: Vec<f32> = Vec::new();
+    let mut cached_stack: Option<(i32, i32, usize)> = None;
+    for box_spec in specs {
+        let stack_key = (box_spec.pos.x, box_spec.pos.z, box_spec.cells);
+        if cached_stack != Some(stack_key) {
+            sample_ground_xz(
+                &base,
+                box_spec.origin.x,
+                box_spec.origin.z,
+                box_spec.voxel_size,
+                box_spec.cells,
+                &mut ground_xz,
+            );
+            cached_stack = Some(stack_key);
+        }
+        if let Some(mut data) = build_box_mesh_with_ground(
+            spec,
+            &base,
+            field,
+            &box_spec,
+            uses_layer_material,
+            &ground_xz,
+        ) {
+            if uses_layer_material {
+                let origin_xz = Vec2::new(box_spec.origin.x, box_spec.origin.z);
+                if let Some(mask) = cliff_mask {
+                    crate::terrain_profile_span!("terrain.worker_cliff_bake");
+                    super::super::cliffs::bake_cliff_colors_on_data(mask, origin_xz, &mut data);
+                }
+                deltas.bake_edit_exposure_on_data(grid, origin_xz, &mut data);
+            }
+            if bake_collision {
+                bake.add_mesh_data(box_spec.origin, &data);
+            }
+            boxes.push((box_spec, data));
+        }
+    }
+    let collider = if bake_collision && !bake.is_empty() {
+        crate::terrain_profile_span!("terrain.worker_collider_bake");
+        bake.bake_into()
+    } else {
+        None
+    };
+    BuiltColumnPayload {
+        boxes,
+        collider,
+        baked_collision: bake_collision,
+        cliff_baked,
+    }
 }
 
 /// Spawna a entidade de UMA caixa voxel (filha da coluna). `visible = false`
 /// para caixas em construção (staged) — entram visíveis só no swap da
 /// coluna completa, para nunca desenhar metade de um LOD ao lado do outro.
+/// Quando `cliff_baked == true`, já nasce com [`crate::cliffs::CliffBaked`]
+/// evitando re-mutação de `Assets<Mesh>` e duplo upload GPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_box_entity(
     commands: &mut Commands,
@@ -430,6 +610,7 @@ pub(crate) fn spawn_box_entity(
     data: super::super::mesh::ChunkMeshData,
     material: &ChunkMaterialHandle,
     visible: bool,
+    cliff_baked: bool,
 ) -> Entity {
     let handle = meshes.add(super::super::runtime::to_bevy_mesh_owned(data));
     let mut entity = commands.spawn((
@@ -453,12 +634,40 @@ pub(crate) fn spawn_box_entity(
     match material {
         ChunkMaterialHandle::Layer(material) => {
             entity.insert(MeshMaterial3d(material.clone()));
+            if cliff_baked {
+                entity.insert(super::super::cliffs::CliffBaked);
+            }
         }
         ChunkMaterialHandle::Standard(material) => {
             entity.insert(MeshMaterial3d(material.clone()));
         }
     }
     entity.id()
+}
+
+pub(crate) fn spawn_column_root(
+    commands: &mut Commands,
+    parent: Entity,
+    coords: UVec2,
+    lod: u8,
+    neighbour_lods: [u8; 4],
+    edit_rev: u64,
+) -> Entity {
+    commands
+        .spawn((
+            Name::new(super::super::plugin::chunk_name(coords)),
+            Transform::default(),
+            Visibility::Inherited,
+            ChildOf(parent),
+            super::super::plugin::TerrainChunk {
+                coords,
+                lod,
+                built_lod: lod,
+                built_neighbours: neighbour_lods,
+                built_edit_rev: edit_rev,
+            },
+        ))
+        .id()
 }
 
 /// Spawna uma COLUNA inteira: a entidade `TerrainChunk` (o nome `chunk
@@ -486,21 +695,7 @@ pub(crate) fn spawn_column(
     edit_rev: u64,
     collision_anchor: Option<Vec2>,
 ) -> (Entity, usize) {
-    let column = commands
-        .spawn((
-            Name::new(super::super::plugin::chunk_name(coords)),
-            Transform::default(),
-            Visibility::Inherited,
-            ChildOf(parent),
-            super::super::plugin::TerrainChunk {
-                coords,
-                lod,
-                built_lod: lod,
-                built_neighbours: neighbour_lods,
-                built_edit_rev: edit_rev,
-            },
-        ))
-        .id();
+    let column = spawn_column_root(commands, parent, coords, lod, neighbour_lods, edit_rev);
     let in_collision_band = spec.collision_resolution > 0
         && collision_anchor.is_none_or(|anchor| column_in_collision_band(anchor, coords, spec));
     let mut meshed = 0;
@@ -516,7 +711,7 @@ pub(crate) fn spawn_column(
             if in_collision_band {
                 bake.add_mesh_data(b.origin, &data);
             }
-            spawn_box_entity(commands, meshes, column, b, data, material, true);
+            spawn_box_entity(commands, meshes, column, b, data, material, true, false);
             meshed += 1;
         }
     }
@@ -541,6 +736,22 @@ pub(crate) fn column_in_collision_band(anchor: Vec2, coords: UVec2, spec: &Terra
         spec.world_size * 0.5,
         super::super::plugin::chunk_edge(spec),
     ) <= crate::host::collision_keep_within(spec)
+}
+
+/// A coluna está na banda de colisão da câmara OU do jogador?
+///
+/// Unifica o critério de `bake_collision` com o piso de LOD 0 em
+/// `select_columns` e com `stream_voxel_colliders` — quando a câmara está
+/// afastada do herói (zoom, free-cam, cinemática), a coluna sob os pés já
+/// nasce com colisor assado no mesmo flush atómico.
+pub(crate) fn column_in_collision_band_any(
+    cam_xz: Vec2,
+    player_xz: Option<Vec2>,
+    coords: UVec2,
+    spec: &TerrainSpec,
+) -> bool {
+    column_in_collision_band(cam_xz, coords, spec)
+        || player_xz.is_some_and(|p| column_in_collision_band(p, coords, spec))
 }
 
 /// Bootstrap do caminho 100% voxel: spawna as colunas dentro do raio de

@@ -20,7 +20,7 @@
 //! e o domínio (barco, peixes, rasterizador do solver), por isso a corrente
 //! desenhada e a sentida são a mesma.
 
-use bevy::math::Vec2;
+use bevy::math::{Vec2, Vec3};
 
 use crate::body::CascadeInfo;
 
@@ -81,6 +81,8 @@ impl StationHydro {
 /// nominal simétrica `half_width`, corrente pelo declive).
 #[derive(Debug, Clone, PartialEq, Default, bevy::prelude::Reflect)]
 pub struct RiverSection {
+    /// Station-major samples (depth, velocity X, velocity Z) from bank to bank.
+    pub current: Vec<[Vec3; FLOW_LANES]>,
     /// Meia-largura molhada do lado `−perp` (esquerda da tangente), m.
     pub wet_left: Vec<f32>,
     /// Meia-largura molhada do lado `+perp`, m.
@@ -102,6 +104,97 @@ impl RiverSection {
             && self.wet_right.len() == n
             && self.open.len() == n
             && self.hydro.len() == n
+    }
+}
+
+/// Rows follow the carved bed. Equal-discharge streamlines can bend around
+/// a gravel bar even along a straight section of the river centreline.
+pub const FLOW_LANES: usize = 15;
+
+impl RiverSection {
+    pub fn sample_current(&self, seg: usize, t: f32, offset: f32) -> Option<Vec3> {
+        let a = self.current.get(seg)?;
+        let b = self.current.get(seg + 1)?;
+        let left = self.wet_left[seg] + (self.wet_left[seg + 1] - self.wet_left[seg]) * t;
+        let right = self.wet_right[seg] + (self.wet_right[seg + 1] - self.wet_right[seg]) * t;
+        let lane =
+            ((offset + left) / (left + right).max(0.01)).clamp(0., 1.) * (FLOW_LANES - 1) as f32;
+        let j = (lane as usize).min(FLOW_LANES - 2);
+        let u = lane - j as f32;
+        Some(a[j].lerp(a[j + 1], u).lerp(b[j].lerp(b[j + 1], u), t))
+    }
+
+    pub fn bake_current(&mut self, stations: &[Vec2], depths: &[[f32; FLOW_LANES]]) {
+        let n = stations.len();
+        if n < 2 || depths.len() != n || !self.matches(n) {
+            self.current.clear();
+            return;
+        }
+        let offset = |i: usize, j: f32| {
+            (self.wet_left[i] + self.wet_right[i]) * j / (FLOW_LANES - 1) as f32 - self.wet_left[i]
+        };
+        let tangent = |i: usize| {
+            (stations[(i + 1).min(n - 1)] - stations[i.saturating_sub(1)]).normalize_or(Vec2::X)
+        };
+        let mut profiles = Vec::with_capacity(n);
+        let mut fractions = Vec::with_capacity(n);
+        for (i, depth) in depths.iter().enumerate() {
+            let mut velocity = [Vec2::ZERO; FLOW_LANES];
+            let mut flux = [0.0; FLOW_LANES];
+            let dx = offset(i, 1.) - offset(i, 0.);
+            for j in 0..FLOW_LANES {
+                let x = offset(i, j as f32);
+                let half = if x < 0. {
+                    self.wet_left[i]
+                } else {
+                    self.wet_right[i]
+                };
+                if depth[j] > 0.01 {
+                    velocity[j] = section_flow(Vec2::X, &self.hydro[i], x, half, depth[j]).flow;
+                }
+                if j > 0 {
+                    flux[j] = flux[j - 1]
+                        + 0.5
+                            * dx
+                            * (depth[j] * velocity[j].x.max(0.)
+                                + depth[j - 1] * velocity[j - 1].x.max(0.));
+                }
+            }
+            let discharge = flux[FLOW_LANES - 1];
+            if discharge > 0.001 {
+                for q in &mut flux {
+                    *q /= discharge;
+                }
+                let h = self.hydro[i];
+                let scale = (h.width * h.hyd_depth * h.speed / discharge).clamp(0.5, 2.);
+                for v in &mut velocity {
+                    *v *= scale;
+                }
+            }
+            profiles.push(velocity);
+            fractions.push(flux);
+        }
+        let streamline = |i: usize, f: f32| {
+            let row = &fractions[i];
+            let j = row.partition_point(|&q| q < f).clamp(1, FLOW_LANES - 1);
+            let u = ((f - row[j - 1]) / (row[j] - row[j - 1]).max(1e-6)).clamp(0., 1.);
+            stations[i] + tangent(i).perp() * offset(i, (j - 1) as f32 + u)
+        };
+        self.current = (0..n)
+            .map(|i| {
+                std::array::from_fn(|j| {
+                    let t = tangent(i);
+                    let a = i.saturating_sub(1);
+                    let b = (i + 1).min(n - 1);
+                    let f = fractions[i][j];
+                    let line = streamline(b, f) - streamline(a, f);
+                    let cross = (line.dot(t.perp()) / line.dot(t).max(0.5)).clamp(-0.7, 0.7);
+                    let v = profiles[i][j];
+                    let world = (t * v.x + t.perp() * (v.y + cross * v.x)).clamp_length_max(6.0);
+                    Vec3::new(depths[i][j], world.x, world.y)
+                })
+            })
+            .collect();
     }
 }
 
@@ -321,6 +414,40 @@ mod tests {
             perimeter: width + 2.0 * depth,
             max_depth: depth,
         }
+    }
+
+    #[test]
+    fn baked_flow_follows_the_wet_channel_and_keeps_dry_banks_still() {
+        let (stations, _) = straight(5, 3.0, 0.);
+        let h = StationHydro {
+            width: 12.,
+            hyd_depth: 1.,
+            speed: 1.5,
+            ..Default::default()
+        };
+        let mut section = RiverSection {
+            wet_left: vec![6.; 5],
+            wet_right: vec![6.; 5],
+            open: vec![0; 5],
+            hydro: vec![h; 5],
+            ..Default::default()
+        };
+        let depths: Vec<_> = (0..5)
+            .map(|i| {
+                std::array::from_fn(|j| (2.5 - (j as f32 - (3 + i) as f32).abs() * 0.5).max(0.))
+            })
+            .collect();
+        section.bake_current(&stations, &depths);
+        let mid = section.sample_current(2, 0., -1.).unwrap();
+        assert!(
+            mid.x > 1.0 && mid.y > 0. && mid.z > 0.,
+            "thalweg moves to +Z: {mid:?}"
+        );
+        assert_eq!(section.sample_current(2, 0., 6.).unwrap(), Vec3::ZERO);
+        assert_eq!(
+            section.sample_current(2, 1., 0.),
+            section.sample_current(3, 0., 0.)
+        );
     }
 
     #[test]

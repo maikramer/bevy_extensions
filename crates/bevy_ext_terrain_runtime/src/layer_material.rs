@@ -503,6 +503,15 @@ pub struct TerrainChunkParams {
     /// `x` profundidade de referência fora da janela (m), `y` escala da
     /// codificação (`d = v² · y`), `z` ganho do levantamento do chão.
     pub snow_b: Vec4,
+    /// Planos de contorno (até 6) da zona de neve perene: `xyz = (nx, nz, d)`
+    /// (distância para dentro `nx·x + nz·z + d`), `w = 1` ativo.
+    pub snow_planes: [Vec4; 6],
+    /// Neve perene: `x` profundidade máxima (m), `y` largura da borda (m),
+    /// `z` cota mínima (m), `w` cota de profundidade plena (m).
+    pub snow_perennial: Vec4,
+    /// Neve perene extra: `x` profundidade mínima na cota base (m),
+    /// `y` número de planos ativos (0 = desligado).
+    pub snow_perennial_b: Vec4,
     /// `xy` centro da janela de rastos, `z` lado do texel (m), `w` = 1 desenha.
     pub trail: Vec4,
     /// `x` texels de lado, `y` molhado 0..1 (lama).
@@ -577,6 +586,9 @@ impl TerrainChunkParams {
             // w = 0: neve, rastos e sombra de nuvem desligados até o publisher.
             snow: Vec4::ZERO,
             snow_b: Vec4::ZERO,
+            snow_planes: [Vec4::ZERO; 6],
+            snow_perennial: Vec4::ZERO,
+            snow_perennial_b: Vec4::ZERO,
             trail: Vec4::ZERO,
             trail_b: Vec4::ZERO,
             cloud: Vec4::ZERO,

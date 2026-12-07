@@ -253,6 +253,26 @@ pub fn hydrostatic_forces(
     sample: impl Fn(Vec2) -> FloatSample,
     wave: impl Fn(Vec2, f32) -> f32,
 ) -> FloatForces {
+    hydrostatic_forces_with_swell(
+        body,
+        origin,
+        rot,
+        velocity,
+        angular_velocity,
+        sample,
+        |p, d| (wave(p, d), 0.0),
+    )
+}
+
+fn hydrostatic_forces_with_swell(
+    body: &FloatingBody,
+    origin: Vec3,
+    rot: Quat,
+    velocity: Vec3,
+    angular_velocity: Vec3,
+    sample: impl Fn(Vec2) -> FloatSample,
+    swell: impl Fn(Vec2, f32) -> (f32, f32),
+) -> FloatForces {
     let body = body.sanitized();
     let m = body.mass;
     let half = body.hull_half;
@@ -268,10 +288,12 @@ pub fn hydrostatic_forces(
     let columns = (n * n) as f32;
     let column_area = body.wet_area() / columns;
     let hull_height = 2.0 * half.y;
+    let column_up = rot * Vec3::Y;
 
     let mut force = Vec3::ZERO;
     let mut torque = Vec3::ZERO;
     let mut submerged_fraction = 0.0_f32;
+    let mut weighted_water_vy = 0.0;
     let mut grounded = false;
 
     for iz in 0..n {
@@ -279,19 +301,17 @@ pub fn hydrostatic_forces(
             let u = (ix as f32 / (n - 1) as f32) * 2.0 - 1.0;
             let v = (iz as f32 / (n - 1) as f32) * 2.0 - 1.0;
             let local = body.hull_center + Vec3::new(u * half.x, 0.0, v * half.z);
-            let world = origin + rot * local;
-            let xz = world.xz();
+            let keel = origin + rot * local - column_up * half.y;
+            let xz = keel.xz();
             let s = sample(xz);
-            let keel = world.y - half.y;
 
             // ── bed contact (beaching) ─────────────────────────────────
             if let Some(bed) = s.bed_y {
-                if bed > keel {
-                    let penetration = bed - keel;
-                    let up = body.ground_stiffness * penetration
-                        - body.ground_damping * velocity.y;
+                if bed > keel.y {
+                    let penetration = bed - keel.y;
+                    let up = body.ground_stiffness * penetration - body.ground_damping * velocity.y;
                     let up = up.max(0.0);
-                    let r = world - com_world;
+                    let r = keel - com_world;
                     let f = Vec3::Y * up;
                     force += f;
                     torque += r.cross(f);
@@ -300,8 +320,7 @@ pub fn hydrostatic_forces(
                     // column count (9 columns would otherwise mean 9x).
                     let share = 1.0 / columns;
                     let hv = Vec3::new(velocity.x, 0.0, velocity.z);
-                    let friction =
-                        -hv * (body.ground_friction * penetration.min(0.30) * m * share);
+                    let friction = -hv * (body.ground_friction * penetration.min(0.30) * m * share);
                     force += friction;
                     torque += r.cross(friction);
                     grounded = true;
@@ -312,19 +331,32 @@ pub fn hydrostatic_forces(
                 continue;
             };
             let depth = s.depth();
-            let drawn = surface + wave(xz, depth) * body.wave_response;
-            let submerged = (drawn - keel).clamp(0.0, hull_height);
+            let (wave_height, wave_vy) = swell(xz, depth);
+            let drawn = surface + wave_height * body.wave_response;
+            let water_vy = wave_vy * body.wave_response;
+            let wet_from = if column_up.y < 0.0 {
+                ((drawn - keel.y) / column_up.y.min(-0.01)).clamp(0.0, hull_height)
+            } else {
+                0.0
+            };
+            let wet_to = if column_up.y < 0.0 {
+                hull_height
+            } else {
+                ((drawn - keel.y) / column_up.y.max(0.01)).clamp(0.0, hull_height)
+            };
+            let submerged = wet_to - wet_from;
             let frac = submerged / hull_height;
             submerged_fraction += frac / columns;
+            weighted_water_vy += water_vy * frac / columns;
             if submerged <= 1e-4 {
                 continue;
             }
 
             // ── Archimedes at the column centre ───────────────────────
             let displaced_volume = column_area * submerged;
-            let buoy = Vec3::Y
-                * (WATER_DENSITY * FLOAT_GRAVITY * displaced_volume * body.buoyancy_gain);
-            let at = Vec3::new(world.x, keel + submerged * 0.5, world.z);
+            let buoy =
+                Vec3::Y * (WATER_DENSITY * FLOAT_GRAVITY * displaced_volume * body.buoyancy_gain);
+            let at = keel + column_up * ((wet_from + wet_to) * 0.5);
             let r = at - com_world;
             force += buoy;
             torque += r.cross(buoy);
@@ -336,12 +368,11 @@ pub fn hydrostatic_forces(
             // nove vezes.
             let share = m / columns;
             let point_vel = velocity + angular_velocity.cross(at - com_world);
-            let water_vel = Vec3::new(s.flow.x, 0.0, s.flow.y);
+            let water_vel = Vec3::new(s.flow.x, water_vy, s.flow.y);
             let rel = point_vel - water_vel;
             let speed = rel.length();
             let drag = rel
-                * (-body.linear_drag * frac * share
-                    - body.quadratic_drag * frac * share * speed);
+                * (-body.linear_drag * frac * share - body.quadratic_drag * frac * share * speed);
             force += drag;
             torque += (at - com_world).cross(drag);
         }
@@ -351,7 +382,7 @@ pub fn hydrostatic_forces(
     // de Arquimedes oscila quase sem perdas (ζ≈0,02) e o barco passa
     // dezenas de segundos a boiar acima/abaixo do equilíbrio.
     if submerged_fraction > 0.01 {
-        let vy = velocity.y;
+        let vy = velocity.y - weighted_water_vy / submerged_fraction;
         force.y -= m * (body.heave_drag * vy + body.heave_quadratic * vy.abs() * vy);
     }
 
@@ -468,7 +499,7 @@ fn step_floating_bodies<S: WaterSource>(
     if dt <= 0.0 {
         return;
     }
-    let env = wave_env(env.as_deref(), time.elapsed_secs());
+    let env = wave_env(env.as_deref(), time.elapsed_secs_wrapped());
     let steps = ((dt / MAX_SUBSTEP).ceil() as usize).clamp(1, MAX_SUBSTEPS);
     let h = dt / steps as f32;
 

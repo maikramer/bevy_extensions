@@ -13,10 +13,13 @@ categories = ["game-development", "rendering"]
 
 [features]
 default = []
+# Instrumentação tracing opt-in nos hot paths do terreno (contrato voxel-framework/src/profile.rs).
+tracing = ["dep:tracing"]
 
 [dependencies]
 bevy = { workspace = true, features = [
     "std",
+    "multi_threaded",
     "bevy_asset",
     "bevy_log",
     "bevy_pbr",
@@ -24,6 +27,7 @@ bevy = { workspace = true, features = [
     "bevy_core_pipeline",
     "bevy_color",
 ] }
+tracing = { version = "0.1", optional = true }
 # Núcleo voxel/transvoxel (field/mods/index/caves/arches/bridges/mesher).
 bevy_voxel_terrain.workspace = true
 # Contrato de cena do voxel (`VoxelTerrain`, features, adapter `.ahgt`).
@@ -52,5 +56,5 @@ serde_json.workspace = true
 # Heightmaps PNG 8/16-bit (o `.ahgt` é decode próprio; PNG passa pelo `image`).
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-[dev-dependencies]
+blake3 = "1"
 tempfile.workspace = true

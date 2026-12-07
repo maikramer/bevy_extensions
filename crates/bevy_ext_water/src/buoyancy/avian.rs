@@ -15,7 +15,7 @@ use avian3d::prelude::{
 };
 use bevy::prelude::*;
 
-use crate::buoyancy::{FloatState, FloatingBody, hydrostatic_forces};
+use crate::buoyancy::{FloatState, FloatingBody, hydrostatic_forces_with_swell};
 use crate::environment::WaterEnvironment;
 use crate::source::{WaterObstacles, WaterSource};
 use crate::waves::WaterKinematics;
@@ -52,7 +52,7 @@ pub fn apply_avian_buoyancy<S: WaterSource>(
     >,
 ) {
     let wave_env = env.as_deref().cloned().unwrap_or_default();
-    let t = time.elapsed_secs();
+    let t = time.elapsed_secs_wrapped();
     let obstacle_list: &[crate::obstacles::WaterObstacle] =
         obstacles.as_deref().map_or(&[], |o| o.obstacles.as_slice());
 
@@ -84,18 +84,14 @@ pub fn apply_avian_buoyancy<S: WaterSource>(
                 flow,
             }
         };
-        let wave = |p: Vec2, depth: f32| {
-            crate::mirror::surface_height_at(
-                p,
-                t,
-                wave_env.wind,
-                wave_env.wind_strength,
-                wave_env.wave_amp,
-                depth,
-            )
+        let swell = |p: Vec2, depth: f32| {
+            let height = wave_env.surface_offset(p, t, depth);
+            const SAMPLE_STEP: f32 = 1.0 / 120.0;
+            let next = wave_env.surface_offset(p, t + SAMPLE_STEP, depth);
+            (height, (next - height) / SAMPLE_STEP)
         };
-        let f = hydrostatic_forces(
-            body, position.0, rotation.0, linear.0, angular.0, sample, wave,
+        let f = hydrostatic_forces_with_swell(
+            body, position.0, rotation.0, linear.0, angular.0, sample, swell,
         );
         let local_spin = rotation.0.inverse() * angular.0;
         // Avian accumulates constant forces while a static hull has no solver

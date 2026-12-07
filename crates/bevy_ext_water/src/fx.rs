@@ -666,20 +666,28 @@ fn water_contact_system<S: WaterSource>(
                 0.0,
             )
         };
-        let planar_speed = planar_vel.length();
         // O contacto mede-se na PEÇA que entra na água: pés do herói (offset
         // 0) ou a quilha de um barco, cujo pivô está à linha de água.
         let contact_pos = pos + Vec3::Y * contact_offset;
         let previous_contact = previous + Vec3::Y * contact_offset;
 
         let p = Vec2::new(pos.x, pos.z);
-        let mut surface: Option<f32> = None;
-        for (body, idx) in bodies.iter().zip(cache.indices.iter()) {
-            if let Some(y) = idx.surface_y_at(body, p) {
-                surface = Some(surface.map_or(y, |a| a.max(y)));
-            }
-        }
-        let Some(surface_y) = surface else {
+        // The indexed section gives contact height, depth and current in one
+        // lookup. Sample the bed only for overlapping water bodies.
+        let bed = std::cell::OnceCell::new();
+        let domain = bodies
+            .iter()
+            .zip(&cache.indices)
+            .filter_map(|(body, idx)| {
+                idx.sample_domain_with_bed(
+                    body,
+                    p,
+                    || *bed.get_or_init(|| source.bed_y(p.x, p.y)),
+                    1.5,
+                )
+            })
+            .max_by(|a, b| a.surface_y.total_cmp(&b.surface_y));
+        let Some(domain) = domain else {
             if contact.wet {
                 contact.wet = false;
                 contact.since_ripple = 0.0;
@@ -687,11 +695,12 @@ fn water_contact_system<S: WaterSource>(
             continue;
         };
         // Submersão da peça de contacto (pés do GLB ou quilha), não do pivô.
+        let surface_y = domain.surface_y;
         let submersion = surface_y - contact_pos.y;
-        let bed_depth = source
-            .bed_y(pos.x, pos.z)
-            .map_or(0.0, |bed| (surface_y - bed).max(0.0));
-        let effective_depth = bed_depth.max(submersion);
+        let current = waves.as_deref().map_or(domain.flow, |w| w.effective_flow_at(p, domain.flow));
+        let planar_vel = planar_vel - current;
+        let planar_speed = planar_vel.length();
+        let effective_depth = domain.depth.max(submersion);
         let zone = classify_depth_zone(effective_depth);
         // Um CASCO precisa de menos coluna para estar "na água" do que um
         // par de botas: um barco assenta com ~7 cm de quilha submersa e a

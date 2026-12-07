@@ -248,6 +248,9 @@ impl MeshBuilder<f32, f32> for ChunkMeshBuilder<'_> {
             tint_vertex_color(world.y, normal.y, self.params.max_height, &self.params.tint);
         if self.params.uses_layer_material {
             color[0] = WALL_NEUTRAL;
+            // G: exposição de edição viva (`DeltaGrid`, 0 = intocado; contrato #29).
+            color[1] = 0.0;
+            color[2] = 0.0;
             color[3] = 1.0;
         }
         self.colors.push(color);
@@ -346,35 +349,50 @@ impl<'a> LatticeField<'a> {
         base: Vec3,
         cell: f32,
         cells: usize,
+        fill_if_uniform: bool,
     ) -> Self {
         let pts = cells + 3;
+        let total = pts * pts * pts;
         debug_assert_eq!(ground_xz.len(), pts * pts);
-        let mut samples = borrow_samples(pts * pts * pts);
+        let mut samples = borrow_samples(total);
         let mut has_pos = false;
         let mut has_neg = false;
 
         if mods.is_empty() {
-            for iz in 0..pts {
-                let z_row = &ground_xz[iz * pts..(iz + 1) * pts];
-                for iy in 0..pts {
-                    let y = base.y + (iy as isize - 1) as f32 * cell;
-                    for &g in z_row {
-                        let v = g - y;
-                        if v > 0.0 {
-                            has_pos = true;
-                        } else {
-                            has_neg = true;
+            let mut gmin = f32::INFINITY;
+            let mut gmax = f32::NEG_INFINITY;
+            for &g in ground_xz {
+                gmin = gmin.min(g);
+                gmax = gmax.max(g);
+            }
+            let y_min = base.y - cell;
+            let y_max = base.y + (cells as f32 + 1.0) * cell;
+            has_pos = gmax > y_min;
+            has_neg = gmin <= y_max;
+            if (has_pos && has_neg) || fill_if_uniform {
+                samples.resize(total, 0.0);
+                let plane = pts * pts;
+                for iz in 0..pts {
+                    let z_row = &ground_xz[iz * pts..(iz + 1) * pts];
+                    let z_base = iz * plane;
+                    for iy in 0..pts {
+                        let y = base.y + (iy as isize - 1) as f32 * cell;
+                        let dst = &mut samples[z_base + iy * pts..z_base + (iy + 1) * pts];
+                        for (d, &g) in dst.iter_mut().zip(z_row) {
+                            *d = g - y;
                         }
-                        samples.push(v);
                     }
                 }
             }
         } else {
+            samples.resize(total, 0.0);
+            let plane = pts * pts;
             let mut z_mods: Vec<usize> = Vec::with_capacity(mods.len());
             let mut zy_mods: Vec<usize> = Vec::with_capacity(mods.len());
             for iz in 0..pts {
                 let z = base.z + (iz as isize - 1) as f32 * cell;
                 let z_row = &ground_xz[iz * pts..(iz + 1) * pts];
+                let z_base = iz * plane;
                 z_mods.clear();
                 for (mi, (_, b)) in mods.iter().enumerate() {
                     if z >= b.min.z && z <= b.max.z {
@@ -383,6 +401,7 @@ impl<'a> LatticeField<'a> {
                 }
                 for iy in 0..pts {
                     let y = base.y + (iy as isize - 1) as f32 * cell;
+                    let dst = &mut samples[z_base + iy * pts..z_base + (iy + 1) * pts];
                     zy_mods.clear();
                     for &mi in &z_mods {
                         let b = &mods[mi].1;
@@ -391,19 +410,24 @@ impl<'a> LatticeField<'a> {
                         }
                     }
                     if zy_mods.is_empty() {
-                        for &g in z_row {
+                        let mut row_min = f32::INFINITY;
+                        let mut row_max = f32::NEG_INFINITY;
+                        for (d, &g) in dst.iter_mut().zip(z_row) {
                             let v = g - y;
-                            if v > 0.0 {
-                                has_pos = true;
-                            } else {
-                                has_neg = true;
-                            }
-                            samples.push(v);
+                            *d = v;
+                            row_min = row_min.min(v);
+                            row_max = row_max.max(v);
+                        }
+                        if row_max > 0.0 {
+                            has_pos = true;
+                        }
+                        if row_min <= 0.0 {
+                            has_neg = true;
                         }
                     } else {
-                        for (ix, &g) in z_row.iter().enumerate() {
+                        for (ix, (d, &g)) in dst.iter_mut().zip(z_row.iter()).enumerate() {
                             let x = base.x + (ix as isize - 1) as f32 * cell;
-                            let mut d = y - g;
+                            let mut dim = y - g;
                             let p = Vec3::new(x, y, z);
                             for &mi in &zy_mods {
                                 let (m, b) = &mods[mi];
@@ -411,18 +435,18 @@ impl<'a> LatticeField<'a> {
                                     continue;
                                 }
                                 let md = m.distance(p);
-                                d = match m.op() {
-                                    ModOp::Union => d.min(md),
-                                    ModOp::Subtract => d.max(-md),
+                                dim = match m.op() {
+                                    ModOp::Union => dim.min(md),
+                                    ModOp::Subtract => dim.max(-md),
                                 };
                             }
-                            let v = -d;
+                            let v = -dim;
                             if v > 0.0 {
                                 has_pos = true;
                             } else {
                                 has_neg = true;
                             }
-                            samples.push(v);
+                            *d = v;
                         }
                     }
                 }
@@ -587,6 +611,7 @@ pub fn build_voxel_mesh_grid(
         params.origin,
         cell,
         params.cells,
+        has_transitions,
     );
     if !field.has_sign_change && !has_transitions {
         return None;
@@ -808,5 +833,41 @@ mod tests {
         // Em Y nunca — as caixas de uma coluna partilham o LOD.
         assert!(!sides.contains(TransitionSide::LowY));
         assert!(!sides.contains(TransitionSide::HighY));
+    }
+
+    #[test]
+    fn fast_grid_path_matches_scalar_density_bit_for_bit() {
+        let params = VoxelChunkParams {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            cells: 16,
+            voxel_size: 1.0,
+            texture_tile_size: 4.0,
+            tint: tint(),
+            max_height: 24.0,
+            uses_layer_material: true,
+            transitions: [false; 4],
+        };
+        let height = |x: f32, z: f32| 7.4 + (x * 0.25).sin() * 2.2 + (z * 0.3).cos() * 1.8;
+        let density = |p: Vec3| p.y - height(p.x, p.z);
+        let pts = params.cells + 3;
+        let mut ground_xz = vec![0.0f32; pts * pts];
+        for iz in 0..pts {
+            let z = params.origin.z + (iz as isize - 1) as f32 * params.voxel_size;
+            for ix in 0..pts {
+                let x = params.origin.x + (ix as isize - 1) as f32 * params.voxel_size;
+                ground_xz[iz * pts + ix] = height(x, z);
+            }
+        }
+        let scalar = build_voxel_mesh(&density, &params).expect("scalar mesh");
+        let fast = build_voxel_mesh_grid(&ground_xz, &[], &density, &params).expect("grid mesh");
+        assert_eq!(scalar.positions, fast.positions);
+        assert_eq!(scalar.normals, fast.normals);
+        assert_eq!(scalar.uvs, fast.uvs);
+        assert_eq!(scalar.colors, fast.colors);
+        assert_eq!(scalar.indices, fast.indices);
+        assert!(
+            fast.colors.iter().all(|c| c[1] == 0.0 && c[2] == 0.0),
+            "uses_layer_material deve inicializar canais G/B em 0.0"
+        );
     }
 }

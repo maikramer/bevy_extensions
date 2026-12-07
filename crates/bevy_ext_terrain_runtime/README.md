@@ -8,10 +8,22 @@ coluna** assado no swap atómico do LOD.
 - `TerrainFeaturesPlugin` — bootstrap one-shot: heightmap (PNG/`.ahgt`/
   procedural) → carve de features (pads, lagos, rios com cachoeiras, cuts,
   plateaus, estradas com pontes, cliffs 3D, `<RockFeatures>`) → mods do
-  campo voxel → colunas dentro do raio de render, água e ribbons.
+  campo voxel, água e ribbons. Com câmara e streaming, as primeiras colunas
+  entram no orçamento de Update. O bootstrap isolado gera-as de imediato.
 - `TerrainPlugin`/`TerrainSet` — ladder de LOD por coluna com histerese e
-  clamp 2:1, construção staged sob orçamento de caixas por frame, cull por
-  `render-distance`, respawn à aproximação, rebake por revisão de edição.
+  clamp 2:1, pipeline assíncrono de 2 estágios em `AsyncComputeTaskPool`
+  (`ColumnTask` + `poll_once`, com fallback síncrono via `VAEL_TERRAIN_ASYNC=0`),
+  cull por `render-distance`, respawn à aproximação, rebake por revisão de edição
+  e configurações vivas (`TerrainStreamingSettings`, `TerrainViewerAnchor`).
+  O arranque, o respawn e o remesh partilham `plugin::ColumnMeshBudget`
+  (`max_in_flight_columns`, `publish_per_frame`, `boxes_per_frame`), seguindo
+  os contratos de `voxel-framework` `0.12.0–0.13.3` (`dev@29873ec3`, cobertos
+  por `tests/voxel_framework_contracts.rs`).
+  A fila conserva uma entrada por coluna até à publicação e expõe
+  `ChunkLodState::is_stalled()`, `pending_columns()`, `in_flight_columns()` e
+  `column_ready_at()`. As cores de falésia (`SharedCliffMask`), a exposição de
+  edições vivas (`DeltaGrid` → canal `G`) e o trimesh Avian são assados no
+  worker antes da publicação atómica (sem duplo upload GPU).
   O orçamento multiplica enquanto `bevy_ext_core::cinematic::StreamingBoost`
   vale (corte de cinemática, pós-respawn) ou `LoadingStreaming` (o véu está em
   cima) — `VAEL_TERRAIN_BOOST=0` tira só o de carga, para A/B.

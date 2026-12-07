@@ -32,6 +32,10 @@ const CONFIG_END: &str = "// === END WORLD CONFIG ===";
 /// Water surface = `StandardMaterial` + the volumetric animated-water extension.
 pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterExtension>;
 
+/// Active volume's lower corner and blend. Absent or zero leaves the authored sheet intact.
+#[derive(Resource, Default)]
+pub struct FallOverlay(pub Vec4);
+
 /// Live world-synced GPU uniforms for volumetric & interactive water.
 #[derive(Debug, Clone, Copy, ShaderType)]
 pub struct WaterUniforms {
@@ -49,6 +53,7 @@ pub struct WaterUniforms {
     pub wind_params: Vec4,
     /// `(pass_mode [0=absorb, 1=add], caustic_gain, scatter_gain, ocean [0 or 1])`.
     pub pass_params: Vec4,
+    pub fall_volume: Vec4,
 }
 
 impl Default for WaterUniforms {
@@ -69,6 +74,7 @@ impl WaterUniforms {
     /// Uniform defaults configured for Pass 2 (`AlphaMode::Add` surface & scatter).
     pub fn surface_default() -> Self {
         Self {
+            fall_volume: Vec4::ZERO,
             wave_window: Vec4::new(0.0, 0.0, 0.0, 0.25),
             sun_dir_day: Vec4::new(0.35, 0.72, 0.59, 1.0),
             sun_color_glint: Vec4::new(1.0, 0.95, 0.86, 1.0),
@@ -135,6 +141,7 @@ impl MaterialExtension for WaterExtension {
 pub fn sync_water_materials(
     materials: Option<ResMut<Assets<WaterMaterial>>>,
     waves: Option<Res<WaterWaveWorld>>,
+    fall: Option<Res<FallOverlay>>,
     env: Option<Res<WaterEnvironment>>,
     time: Option<Res<Time>>,
     cfg: Option<Res<WaterConfigResource>>,
@@ -147,21 +154,18 @@ pub fn sync_water_materials(
         return;
     }
 
-    let fallback = WaterEnvironment::default();
+    let mut fallback = WaterEnvironment::default();
+    if let Some(cfg) = cfg.as_deref() {
+        fallback.wind = cfg.0.wind;
+        fallback.wind_strength = cfg.0.wind_strength;
+        fallback.wave_amp = cfg.0.wave_amp;
+    }
     let env = env.as_deref().unwrap_or(&fallback);
     // O shader (`active_time`) lê `globals.time` diretamente no GPU quando `w == 0`:
     // publicar `time.elapsed_secs()` aqui forçava `Assets<WaterMaterial>::iter_mut`
     // a marcar todo material como modificado TODOS os frames (recriando bind groups).
     let time_override = if time.is_some() { 0.0 } else { env.time };
-    let base_cfg = cfg.as_ref().map(|c| &c.0);
-    let wave_amp = base_cfg.map_or(env.wave_amp, |c| c.wave_amp);
     let rain = env.rain.clamp(0.0, 1.0);
-
-    let (wind_x, wind_z, wind_strength) = if let Some(c) = base_cfg {
-        (c.wind[0], c.wind[1], c.wind_strength)
-    } else {
-        (env.wind[0], env.wind[1], env.wind_strength)
-    };
 
     // A direção/cor da luz: ambiente do host; sem ele, a `DirectionalLight`.
     let (sun_dir, day, glint_color, glint_strength) =
@@ -197,11 +201,12 @@ pub fn sync_water_materials(
             Vec4::ZERO
         }
     });
+    let fall_volume = fall.map_or(Vec4::ZERO, |v| v.0);
     let target_sun_dir_day = sun_dir.extend(day);
     let target_sun_color_glint = glint_color.extend(glint_strength);
     let target_sky_zenith_rain = zenith.extend(rain);
     let target_sky_horizon_time = horizon.extend(time_override);
-    let target_wind_params = Vec4::new(wind_x, wind_z, wind_strength, wave_amp);
+    let target_wind_params = env.wind_params();
 
     let w_handles = waves.as_ref().map(|w| (&w.wave_tex, &w.domain_tex, &w.obstacle_tex));
     let near = |a: Vec4, b: Vec4| (a - b).abs().max_element() <= 1e-5;
@@ -209,7 +214,7 @@ pub fn sync_water_materials(
     let mut dirty_ids: Vec<AssetId<WaterMaterial>> = Vec::new();
     for (id, mat) in materials.iter() {
         let p = &mat.extension.params;
-        let params_same = near(p.wave_window, wave_window)
+        let params_same = near(p.fall_volume, fall_volume) && near(p.wave_window, wave_window)
             && near(p.sun_dir_day, target_sun_dir_day)
             && near(p.sun_color_glint, target_sun_color_glint)
             && near(p.sky_zenith_rain, target_sky_zenith_rain)
@@ -234,6 +239,7 @@ pub fn sync_water_materials(
         };
         let p = &mut mat.extension.params;
         p.wave_window = wave_window;
+        p.fall_volume = fall_volume;
         p.sun_dir_day = target_sun_dir_day;
         p.sun_color_glint = target_sun_color_glint;
         p.sky_zenith_rain = target_sky_zenith_rain;

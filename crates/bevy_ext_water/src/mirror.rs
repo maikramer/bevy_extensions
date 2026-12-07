@@ -120,7 +120,7 @@ fn mirror_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 }
 
 /// Altura da SUPERFÍCIE visível num ponto — o espelho CPU do
-/// `gerstner_swell(...).y` do `water.wesl`, i.e. o deslocamento vertical que o
+/// `gerstner_swell(...).height` do `water.wesl`, i.e. o deslocamento vertical que o
 /// VÉRTICE da malha de água recebe. É esta a cota que um corpo flutuante sente.
 ///
 /// Não confundir com [`wave_height_at`]: aquele replica o `wave_height` do
@@ -130,9 +130,8 @@ fn mirror_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 ///
 /// `depth` é a profundidade local da coluna (`surface − bed`, m): a rampa
 /// `smoothstep(0.38, 1.35, depth)` é a `deep_swell` do shader — as ondas
-/// morrem na praia em vez de balançar um barco encalhado. O `dist_damp` da
-/// câmara e a máscara de bordo do mesh ficam de fora (quem flutua está dentro
-/// do corpo e perto da câmara). O termo interactivo do solver (`wave_tex`)
+/// morrem na praia em vez de balançar um barco encalhado. A máscara de bordo
+/// do mesh fica de fora. O termo interactivo do solver (`wave_tex`)
 /// também não é espelhável sem readback; a amplitude dele é ≤0,10 m.
 pub fn surface_height_at(
     p: Vec2,
@@ -142,9 +141,8 @@ pub fn surface_height_at(
     wave_amp: f32,
     depth: f32,
 ) -> f32 {
-    let wdir = (Vec2::new(wind[0], wind[1]) + Vec2::new(1e-4, 0.0)).normalize();
-    // O shader usa `strength` cru na velocidade e só clampa no ganho.
-    let strength = wind_strength;
+    let wdir = (Vec2::from_array(wind) + Vec2::new(1e-4, 0.0)).normalize_or(Vec2::X);
+    let strength = wind_strength.clamp(0.0, 3.0);
     let speed = 0.68 + 0.45 * strength;
 
     // DOMAIN WARP do `gerstner_swell` (0.085/0.095 e 1.8) — diferente do warp
@@ -171,7 +169,7 @@ pub fn surface_height_at(
     );
 
     // `VERTEX_WAVE_GAIN` (0.18) × o ganho de vento e a amplitude do mundo.
-    let gain = 0.18 * (0.45 + 0.40 * strength.clamp(0.2, 2.2)) * wave_amp;
+    let gain = 0.18 * (0.45 + 0.40 * strength.clamp(0.2, 2.2)) * wave_amp.max(0.0);
     let (k0, k1, k2, k3) = (0.58_f32, 0.96, 1.54, 2.48);
     let g = 9.81_f32;
     let mut h = 0.0;

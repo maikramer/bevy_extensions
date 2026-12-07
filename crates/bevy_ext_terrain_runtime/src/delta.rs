@@ -229,6 +229,43 @@ impl DeltaGrid {
         self.revision
     }
 
+    /// Fator `[0.0, 1.0]` de superfície exposta por edição viva em `(x, z)`
+    /// (adaptação do contrato `#29` `ATTRIBUTE_FACE_EXPOSED` de `voxel-framework`
+    /// para terreno SDF + `DeltaGrid`). Curto-circuito O(1) quando não há edições.
+    pub fn edit_exposure(&self, base: &BrushGrid, x: f32, z: f32) -> f32 {
+        if self.rects.is_empty() {
+            return 0.0;
+        }
+        let Some(edited_y) = self.sample(x, z) else {
+            return 0.0;
+        };
+        let delta = (edited_y - base.sample(x, z)).abs();
+        ((delta - 0.05) / 0.45).clamp(0.0, 1.0)
+    }
+
+    /// Grava o fator de exposição de edição viva no canal `G` (`color[1]`) de
+    /// [`bevy_voxel_terrain::ChunkMeshData`] (caminho `TerrainChunkMaterial`).
+    /// Devolve quantos vértices têm exposição não-nula.
+    pub fn bake_edit_exposure_on_data(
+        &self,
+        base: &BrushGrid,
+        origin: Vec2,
+        data: &mut bevy_voxel_terrain::ChunkMeshData,
+    ) -> usize {
+        if self.rects.is_empty() {
+            return 0;
+        }
+        let mut marked = 0;
+        for (color, pos) in data.colors.iter_mut().zip(data.positions.iter()) {
+            let exposure = self.edit_exposure(base, origin.x + pos[0], origin.y + pos[2]);
+            color[1] = exposure;
+            if exposure > 0.0 {
+                marked += 1;
+            }
+        }
+        marked
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rects.is_empty()
     }

@@ -112,6 +112,7 @@ pub struct WaterWaveWorld {
     pub active_water: bool,
     /// Cached waterline obstacles overlapping the rolling wave window.
     pub active_obstacles: Vec<WaterObstacle>,
+    detail_lod: Vec3,
     domain_populated: bool,
     last_domain_origin: IVec2,
     last_terrain_sig: u64,
@@ -606,6 +607,7 @@ fn update_wave_window_and_domain<S: WaterSource>(
 ) {
     if let Some(pos) = window_focus(focus.as_deref(), &cam_q) {
         waves.update_window_focus(pos);
+        waves.detail_lod = pos.extend(source.as_ref().map_or(0., |s| s.detail_radius()));
     }
 
     let Some(source) = source else {
@@ -702,6 +704,7 @@ fn update_wave_window_and_domain<S: WaterSource>(
 
 #[derive(Resource, Default)]
 struct ExtractedWaveFrame {
+    detail_lod: Vec3,
     wave_tex: Handle<Image>,
     domain_tex: Handle<Image>,
     obstacle_tex: Handle<Image>,
@@ -729,6 +732,7 @@ fn extract_wave_frame(
     out.domain_tex = waves.domain_tex.clone();
     out.obstacle_tex = waves.obstacle_tex.clone();
     out.window = waves.window_vec4();
+    out.detail_lod = waves.detail_lod;
     out.shift_fine = waves.pending_shift_fine;
     out.active = waves.active_water;
     out.impulses.clear();
@@ -933,6 +937,7 @@ fn pack_sim_uniforms(
     floats[11] = count as f32;
     // 3: physics
     floats[12] = g_eff;
+    floats[13..16].copy_from_slice(&frame.detail_lod.to_array());
     // 4..13: kernel (9 vec4s)
     for (k, v) in kernel_packed.iter().enumerate() {
         let base = 16 + k * 4;
@@ -1100,6 +1105,7 @@ impl<S: WaterSource> Plugin for WaterWavePlugin<S> {
             impulses: Vec::new(),
             active_water: false,
             active_obstacles: Vec::new(),
+            detail_lod: Vec3::new(0.,0.,f32::MAX),
             domain_populated: false,
             last_domain_origin: IVec2::ZERO,
             last_terrain_sig: 0,
@@ -1205,6 +1211,7 @@ mod tests {
             impulses: Vec::new(),
             active_water: false,
             active_obstacles: Vec::new(),
+            detail_lod: Vec3::new(0.,0.,f32::MAX),
             domain_populated: false,
             last_domain_origin: IVec2::ZERO,
             last_terrain_sig: 0,

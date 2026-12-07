@@ -81,6 +81,207 @@ pub struct SnowClimate {
     pub game_dt: f32,
     /// Ganho da queda ao vivo; 0 usa [`VISUAL_FALL_GAIN`].
     pub fall_gain: f32,
+    /// Quando `true`, a queda atual vem de um bioma de neve perene (p. ex.
+    /// Picos Gelados num dia de verão): acumula apenas dentro da zona perene
+    /// e mantém a referência global seca fora dela.
+    pub snow_zone_only: bool,
+}
+
+/// Zona convexa de neve perene (picos alpinos, geleiras).
+///
+/// Define um piso permanente do manto: a neve nunca derrete abaixo deste piso
+/// (respeitando encostas íngremes, abrigos sob telhados e pavimento), e o
+/// shader usa os mesmos planos para desenhar os picos nevados além da janela
+/// de 512 m sem costura na borda.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerennialSnowZone {
+    /// Polígono convexo em XZ (3..=6 vértices).
+    pub polygon: Vec<Vec2>,
+    /// Profundidade plena nas cotas altas, metros (ex. `0.42`).
+    pub depth_m: f32,
+    /// Profundidade mínima nas cotas baixas dentro da zona, metros (ex. `0.10`).
+    pub min_depth_m: f32,
+    /// Largura da transição suave para dentro da borda, metros (ex. `48.0`).
+    pub edge_feather_m: f32,
+    /// Cota mínima onde a neve começa a pegar, metros.
+    pub min_height_m: f32,
+    /// Cota onde atinge `depth_m`, metros.
+    pub full_height_m: f32,
+}
+
+impl PerennialSnowZone {
+    /// Planos de contorno com normal unitária apontada para o interior:
+    /// `(nx, nz, d, 1.0)` tal que `nx·x + nz·z + d >= 0` no interior.
+    #[must_use]
+    pub fn half_planes(&self) -> ([Vec4; 6], u32) {
+        let mut planes = [Vec4::ZERO; 6];
+        let n = self.polygon.len();
+        if n < 3 {
+            return (planes, 0);
+        }
+        // Área assinada em XZ para garantir que a normal aponta para dentro.
+        let mut area2 = 0.0f32;
+        for i in 0..n {
+            let a = self.polygon[i];
+            let b = self.polygon[(i + 1) % n];
+            area2 += a.x * b.y - b.x * a.y;
+        }
+        let sign = if area2 >= 0.0 { 1.0 } else { -1.0 };
+        let mut count = 0usize;
+        for i in 0..n {
+            if count >= 6 {
+                break;
+            }
+            let a = self.polygon[i];
+            let b = self.polygon[(i + 1) % n];
+            let e = b - a;
+            let len = e.length();
+            if len < 1e-4 {
+                continue;
+            }
+            let normal = Vec2::new(-e.y * sign, e.x * sign) / len;
+            let d = -normal.dot(a);
+            planes[count] = Vec4::new(normal.x, normal.y, d, 1.0);
+            count += 1;
+        }
+        (planes, count as u32)
+    }
+
+    /// Máscara suave `0..1` da zona (distância à borda + ruído orgânico).
+    #[must_use]
+    pub fn edge_mask(&self, xz: Vec2) -> f32 {
+        let (planes, count) = self.half_planes();
+        if count < 3 || self.depth_m <= 0.0 {
+            return 0.0;
+        }
+        edge_mask_from_planes(&planes, count, self.edge_feather_m, xz)
+    }
+
+    /// Profundidade perene em `(xz, height_m)`, metros.
+    #[must_use]
+    pub fn depth_at(&self, xz: Vec2, height_m: f32) -> f32 {
+        let (planes, count) = self.half_planes();
+        if count < 3 || self.depth_m <= 0.0 {
+            return 0.0;
+        }
+        perennial_depth_from_planes(
+            &planes,
+            count,
+            self.depth_m,
+            self.min_depth_m,
+            self.edge_feather_m,
+            self.min_height_m,
+            self.full_height_m,
+            xz,
+            height_m,
+        )
+    }
+}
+
+/// Zonas de neve perene registadas pelo jogo.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct PerennialSnow {
+    pub zones: Vec<PerennialSnowZone>,
+}
+
+impl PerennialSnow {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.zones.iter().all(|z| z.polygon.len() < 3 || z.depth_m <= 0.0)
+    }
+
+    #[must_use]
+    pub fn depth_at(&self, xz: Vec2, height_m: f32) -> f32 {
+        self.zones
+            .iter()
+            .map(|z| z.depth_at(xz, height_m))
+            .fold(0.0f32, f32::max)
+    }
+
+    #[must_use]
+    pub fn mask_at(&self, xz: Vec2) -> f32 {
+        self.zones
+            .iter()
+            .map(|z| z.edge_mask(xz))
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Uniforms da primeira zona ativa para o shader de chunks.
+    #[must_use]
+    pub(crate) fn shader_uniforms(&self) -> ([Vec4; 6], Vec4, Vec4) {
+        for zone in &self.zones {
+            let (planes, count) = zone.half_planes();
+            if count >= 3 && zone.depth_m > 0.0 {
+                return (
+                    planes,
+                    Vec4::new(
+                        zone.depth_m,
+                        zone.edge_feather_m.max(1.0),
+                        zone.min_height_m,
+                        zone.full_height_m.max(zone.min_height_m + 1.0),
+                    ),
+                    Vec4::new(zone.min_depth_m.max(0.0), count as f32, 0.0, 0.0),
+                );
+            }
+        }
+        ([Vec4::ZERO; 6], Vec4::ZERO, Vec4::ZERO)
+    }
+}
+
+fn hash21(p: Vec2) -> f32 {
+    ((p.dot(Vec2::new(127.1, 311.7))).sin() * 43_758.547).fract().abs()
+}
+
+fn perennial_vnoise(p: Vec2) -> f32 {
+    let i = p.floor();
+    let f = p - i;
+    let u = f * f * (Vec2::splat(3.0) - 2.0 * f);
+    let a = hash21(i) * (1.0 - u.x) + hash21(i + Vec2::new(1.0, 0.0)) * u.x;
+    let b = hash21(i + Vec2::new(0.0, 1.0)) * (1.0 - u.x)
+        + hash21(i + Vec2::new(1.0, 1.0)) * u.x;
+    a * (1.0 - u.y) + b * u.y
+}
+
+fn edge_mask_from_planes(planes: &[Vec4; 6], count: u32, feather: f32, xz: Vec2) -> f32 {
+    let mut dist_in = f32::MAX;
+    for pl in planes.iter().take(count as usize) {
+        dist_in = dist_in.min(pl.x * xz.x + pl.y * xz.y + pl.z);
+    }
+    if dist_in < -16.0 {
+        return 0.0;
+    }
+    let jitter = (perennial_vnoise(xz * 0.025 + Vec2::new(11.7, 23.1)) - 0.5) * 24.0;
+    smoothstep(0.0, feather.max(1.0), dist_in + jitter)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn perennial_depth_from_planes(
+    planes: &[Vec4; 6],
+    count: u32,
+    depth_m: f32,
+    min_depth_m: f32,
+    feather: f32,
+    min_h: f32,
+    full_h: f32,
+    xz: Vec2,
+    height_m: f32,
+) -> f32 {
+    let mut dist_in = f32::MAX;
+    for pl in planes.iter().take(count as usize) {
+        dist_in = dist_in.min(pl.x * xz.x + pl.y * xz.y + pl.z);
+    }
+    if dist_in < -16.0 {
+        return 0.0;
+    }
+    let jitter = (perennial_vnoise(xz * 0.025 + Vec2::new(11.7, 23.1)) - 0.5) * 24.0;
+    let edge_k = smoothstep(0.0, feather.max(1.0), dist_in + jitter);
+    if edge_k <= 0.0 {
+        return 0.0;
+    }
+    let base_k = smoothstep(min_h - 6.0, min_h + 6.0, height_m + jitter * 0.2);
+    let elev_k = smoothstep(min_h, full_h.max(min_h + 1.0), height_m + jitter * 0.25);
+    let depth = min_depth_m + (depth_m - min_depth_m) * elev_k;
+    edge_k * base_k * depth
 }
 
 /// Pede um manto já assente: todas as células (e a referência) passam a
@@ -122,6 +323,20 @@ impl SnowShelter {
     /// Marca uma célula de abrigo total. O chamador agrupa as mudanças numa geração.
     pub fn cover_cell(&mut self, cell: IVec2) -> bool {
         self.raise(cell, u8::MAX)
+    }
+
+    /// Remove o abrigo de uma célula (ex.: telhado arrancado em ruína). O chamador
+    /// agrupa as mudanças numa geração.
+    pub fn uncover_cell(&mut self, cell: IVec2) -> bool {
+        let tile = cell.div_euclid(IVec2::splat(SHELTER_TILE as i32));
+        let local = cell.rem_euclid(IVec2::splat(SHELTER_TILE as i32));
+        let Some(data) = self.tiles.get_mut(&tile) else {
+            return false;
+        };
+        let slot = &mut data[local.y as usize * SHELTER_TILE + local.x as usize];
+        let changed = *slot != 0;
+        *slot = 0;
+        changed
     }
 
     fn raise(&mut self, cell: IVec2, value: u8) -> bool {
@@ -236,6 +451,12 @@ pub struct SnowState {
     /// Abrigo 0..1 por célula da janela (cópia do [`SnowShelter`]).
     shelter: Vec<f32>,
     retention_limit: Vec<f32>,
+    /// Piso permanente por célula (de [`PerennialSnow`], com retenção de encosta).
+    baseline: Vec<f32>,
+    /// Máscara suave `0..1` da zona perene por célula (para `snow_zone_only`).
+    perennial_mask: Vec<f32>,
+    /// Cópia das zonas perenes activas (para consultas fora da janela e shader).
+    perennial: PerennialSnow,
     shelter_generation: Option<u64>,
     /// Pack de um plano aberto ao clima do foco: o que nasce nas células
     /// novas e o que o shader usa fora da janela.
@@ -256,7 +477,7 @@ pub struct SnowState {
 
 impl SnowState {
     fn has_snow(&self) -> bool {
-        self.reference > 0.0 || self.has_local_snow
+        self.reference > 0.0 || self.has_local_snow || !self.perennial.is_empty()
     }
 
     fn new(image: Handle<Image>) -> Self {
@@ -267,6 +488,9 @@ impl SnowState {
             slope_retention: vec![1.0; n],
             shelter: vec![0.0; n],
             retention_limit: vec![f32::INFINITY; n],
+            baseline: vec![0.0; n],
+            perennial_mask: vec![0.0; n],
+            perennial: PerennialSnow::default(),
             shelter_generation: None,
             reference: 0.0,
             pending_dt: 0.0,
@@ -293,20 +517,42 @@ impl SnowState {
         self.origin
     }
 
-    /// Cobertura 0..1 em `xz`. Fora da janela é a da referência.
+    /// Cobertura 0..1 em `xz`. Fora da janela usa a referência e a neve perene.
     #[must_use]
     pub fn coverage_at(&self, xz: Vec2) -> f32 {
         snow_coverage(self.depth_at(xz))
     }
 
-    /// Profundidade em `xz`, metros (bilinear). Fora da janela é a da
-    /// referência.
+    /// Profundidade em `xz`, metros (bilinear). Fora da janela usa a referência
+    /// e a neve perene (com cota cheia se fora da grelha de alturas).
     #[must_use]
     pub fn depth_at(&self, xz: Vec2) -> f32 {
         if !self.drawing {
             return 0.0;
         }
-        depth_at(&self.depth, self.origin, xz).unwrap_or(self.reference)
+        depth_at(&self.depth, self.origin, xz).unwrap_or_else(|| {
+            let far = self
+                .perennial
+                .zones
+                .iter()
+                .map(|z| z.depth_at(xz, z.full_height_m))
+                .fold(0.0f32, f32::max);
+            self.reference.max(far)
+        })
+    }
+
+    /// Profundidade em `pos` 3D (usando `pos.y` para a neve perene fora da
+    /// janela — ideal para tampas de neve em props e telhados distantes).
+    #[must_use]
+    pub fn depth_at_3d(&self, pos: Vec3) -> f32 {
+        if !self.drawing {
+            return 0.0;
+        }
+        let xz = Vec2::new(pos.x, pos.z);
+        let perennial = self.perennial.depth_at(xz, pos.y);
+        depth_at(&self.depth, self.origin, xz)
+            .map(|d| d.max(perennial))
+            .unwrap_or_else(|| self.reference.max(perennial))
     }
 
     /// Pack de referência (plano aberto ao clima do foco), metros.
@@ -315,9 +561,15 @@ impl SnowState {
         if self.drawing { self.reference } else { 0.0 }
     }
 
+    /// Zonas de neve perene activas.
+    #[must_use]
+    pub fn perennial(&self) -> &PerennialSnow {
+        &self.perennial
+    }
+
     /// Média da cobertura nos pontos que caem dentro da janela.
     ///
-    /// Pontos fora da janela leem a referência. Sem pontos devolve 0.
+    /// Pontos fora da janela leem a referência e a neve perene. Sem pontos devolve 0.
     #[must_use]
     pub fn mean_points(&self, points: &[Vec2]) -> f32 {
         if points.is_empty() {
@@ -403,6 +655,7 @@ pub fn simulate_snow(
     focus: Option<Res<SnowFocus>>,
     terrain: Option<Res<TerrainRuntime>>,
     shelter: Option<Res<SnowShelter>>,
+    perennial: Option<Res<PerennialSnow>>,
     seed: Option<Res<SnowSeed>>,
     state: Option<ResMut<SnowState>>,
     mut images: ResMut<Assets<Image>>,
@@ -414,10 +667,17 @@ pub fn simulate_snow(
     if terrain.as_ref().is_some_and(|runtime| runtime.is_changed()) {
         state.heights_ready = false;
     }
+    let next_perennial = perennial.as_deref().cloned().unwrap_or_default();
+    let perennial_changed = state.perennial != next_perennial;
+    if perennial_changed {
+        state.perennial = next_perennial;
+    }
     let climate = climate.as_deref().copied().unwrap_or_default();
     if !climate.enabled {
         if state.drawing || state.has_snow() {
             state.depth.fill(0.0);
+            state.baseline.fill(0.0);
+            state.perennial_mask.fill(0.0);
             state.reference = 0.0;
             state.drawing = false;
             upload(&mut state, &mut images);
@@ -425,7 +685,8 @@ pub fn simulate_snow(
         return;
     }
     let focus = focus.map(|f| f.xz).unwrap_or(Vec2::ZERO);
-    if seed.is_none() && climate.snowfall_mm_h <= 0.0 && !state.has_snow() {
+    let has_perennial = !state.perennial.is_empty();
+    if seed.is_none() && climate.snowfall_mm_h <= 0.0 && !state.has_snow() && !has_perennial {
         // Zero continua zero ao mover a janela. As alturas e os abrigos
         // da nova posição só são necessários quando voltar a nevar.
         let origin = snap_origin(focus);
@@ -501,17 +762,47 @@ pub fn simulate_snow(
         }
         state.shelter_generation = shelter_key;
     }
+    if state.heights_ready && (refresh || perennial_changed) {
+        let origin = state.origin;
+        let SnowState {
+            heights,
+            slope_retention,
+            baseline,
+            perennial_mask,
+            perennial,
+            ..
+        } = &mut *state;
+        if perennial.is_empty() {
+            baseline.fill(0.0);
+            perennial_mask.fill(0.0);
+        } else {
+            for z in 0..SNOW_CELLS {
+                let wz = origin.y + (z as f32 + 0.5) * SNOW_CELL_M;
+                for x in 0..SNOW_CELLS {
+                    let i = z * SNOW_CELLS + x;
+                    let wx = origin.x + (x as f32 + 0.5) * SNOW_CELL_M;
+                    let xz = Vec2::new(wx, wz);
+                    perennial_mask[i] = perennial.mask_at(xz);
+                    baseline[i] = perennial.depth_at(xz, heights[i]) * slope_retention[i];
+                }
+            }
+        }
+    }
     if let Some(seed) = seed.as_deref() {
         let depth = seed.depth_m.max(0.0);
         state.reference = depth;
         state.depth.fill(f32::NAN);
         commands.remove_resource::<SnowSeed>();
     }
-    if state.heights_ready && (refresh || seed.is_some()) {
+    if state.heights_ready && (refresh || seed.is_some() || perennial_changed) {
         let state = &mut *state;
         for (i, depth) in state.depth.iter_mut().enumerate() {
+            let exposure = 1.0 - state.shelter[i];
+            let floor = state.baseline[i] * exposure;
             if depth.is_nan() {
-                *depth = state.reference * state.slope_retention[i] * (1.0 - state.shelter[i]);
+                *depth = (state.reference * state.slope_retention[i] * exposure).max(floor);
+            } else if floor > *depth {
+                *depth = floor;
             }
         }
     }
@@ -534,11 +825,17 @@ pub fn simulate_snow(
             VISUAL_FALL_GAIN
         };
         let fall = climate.snowfall_mm_h * gain;
+        let ref_fall = if climate.snow_zone_only { 0.0 } else { fall };
+        let ref_temp = if climate.snow_zone_only {
+            climate.temperature_c.max(6.0)
+        } else {
+            climate.temperature_c
+        };
         state.reference = step_depth(
             state.reference,
-            fall,
+            ref_fall,
             climate.rain_mm_h,
-            climate.temperature_c,
+            ref_temp,
             climate.sun,
             0.0,
             dt,
@@ -547,16 +844,28 @@ pub fn simulate_snow(
         let state = &mut *state;
         for (i, depth) in state.depth.iter_mut().enumerate() {
             let exposure = 1.0 - state.shelter[i];
-            let temp = cell_temperature(climate.temperature_c, state.heights[i], focus_h);
-            *depth = step_retained_depth(
+            let zone_k = if climate.snow_zone_only {
+                state.perennial_mask[i]
+            } else {
+                1.0
+            };
+            let cell_fall = fall * exposure * zone_k;
+            let temp = if climate.snow_zone_only && zone_k < 0.05 {
+                climate.temperature_c.max(6.0)
+            } else {
+                cell_temperature(climate.temperature_c, state.heights[i], focus_h)
+            };
+            let stepped = step_retained_depth(
                 *depth,
-                fall * exposure,
+                cell_fall,
                 climate.rain_mm_h * exposure,
                 temp,
                 climate.sun,
                 state.slope_retention[i],
                 dt,
             );
+            let floor = state.baseline[i] * exposure;
+            *depth = stepped.max(floor);
         }
         advect(
             &mut state.depth,
@@ -565,6 +874,20 @@ pub fn simulate_snow(
             SNOW_CELL_M,
             dt,
         );
+        if has_perennial {
+            let SnowState {
+                depth,
+                baseline,
+                shelter,
+                ..
+            } = &mut *state;
+            for ((d, base), sh) in depth.iter_mut().zip(baseline).zip(shelter) {
+                let floor = *base * (1.0 - *sh);
+                if *d < floor {
+                    *d = floor;
+                }
+            }
+        }
     } else if !due {
         // Sem passo neste frame: o tempo fica pendente.
     } else if !working {
@@ -573,7 +896,7 @@ pub fn simulate_snow(
     // Compacted streets keep a dusting; roofs keep the open-air pack.
     // Apply after drifting and seeding, including late-streamed shelters.
     if state.heights_ready
-        && (working || refresh || shelter_changed || seed.is_some() || !state.drawing)
+        && (working || refresh || shelter_changed || perennial_changed || seed.is_some() || !state.drawing)
     {
         let SnowState {
             depth,
@@ -669,6 +992,9 @@ pub(crate) struct Published {
     material: AssetId<TerrainChunkMaterial>,
     snow: Vec4,
     snow_b: Vec4,
+    snow_planes: [Vec4; 6],
+    snow_perennial: Vec4,
+    snow_perennial_b: Vec4,
     trail: Vec4,
     trail_b: Vec4,
     cloud: Vec4,
@@ -676,6 +1002,20 @@ pub(crate) struct Published {
     snow_id: AssetId<Image>,
     trail_id: AssetId<Image>,
     cloud_id: AssetId<Image>,
+}
+
+/// Passo de quantização dos valores contínuos publicados no material
+/// (transmitância média das nuvens, direção da luz, humidade).
+///
+/// Tocar no `TerrainChunkMaterial` — um asset partilhado por TODOS os chunks —
+/// faz o Bevy (`mark_meshes_as_changed_if_their_materials_changed`) re-extrair
+/// cada chunk, recalcular `Aabb` e voltar a especializar. A transmitância das
+/// nuvens derivava na 7.ª casa decimal a cada frame: ~1000 chunks
+/// re-extraídos por frame (medido a 2026-11-25). 1/256 é invisível no chão.
+const PUBLISH_STEP: f32 = 1.0 / 256.0;
+
+fn quantize(value: f32, step: f32) -> f32 {
+    (value / step).round() * step
 }
 
 /// Escreve janelas e texturas no material único. Só toca no asset quando
@@ -703,20 +1043,39 @@ pub(crate) fn publish_ground(
         *last = None;
     }
 
-    let (snow_params, snow_b, snow_id) = match state.as_deref() {
-        Some(state) if state.draws() && state.has_snow() => (
-            Vec4::new(state.origin().x, state.origin().y, SNOW_CELL_M, 1.0),
-            // Referência fora da janela, escala da codificação, ganho do
-            // levantamento do chão (1 = a profundidade real).
-            Vec4::new(state.reference_depth(), DEPTH_ENCODE_MAX_M, 1.0, 0.0),
-            textures.snow.id(),
-        ),
-        _ => (Vec4::ZERO, Vec4::ZERO, textures.snow.id()),
-    };
+    let (snow_params, snow_b, snow_planes, snow_perennial, snow_perennial_b, snow_id) =
+        match state.as_deref() {
+            Some(state) if state.draws() && state.has_snow() => {
+                let (planes, per_a, per_b) = state.perennial.shader_uniforms();
+                (
+                    Vec4::new(state.origin().x, state.origin().y, SNOW_CELL_M, 1.0),
+                    // Referência fora da janela, escala da codificação, ganho do
+                    // levantamento do chão (1 = a profundidade real).
+                    Vec4::new(state.reference_depth(), DEPTH_ENCODE_MAX_M, 1.0, 0.0),
+                    planes,
+                    per_a,
+                    per_b,
+                    textures.snow.id(),
+                )
+            }
+            _ => (
+                Vec4::ZERO,
+                Vec4::ZERO,
+                [Vec4::ZERO; 6],
+                Vec4::ZERO,
+                Vec4::ZERO,
+                textures.snow.id(),
+            ),
+        };
     let (trail_params, trail_b, trail_id) = match trails.as_deref() {
         Some(field) if field.enabled && field.texels > 0 && field.texel_m > 0.0 => (
             Vec4::new(field.centre.x, field.centre.y, field.texel_m, 1.0),
-            Vec4::new(field.texels as f32, field.wetness.clamp(0.0, 1.0), 0.0, 0.0),
+            Vec4::new(
+                field.texels as f32,
+                quantize(field.wetness.clamp(0.0, 1.0), PUBLISH_STEP),
+                0.0,
+                0.0,
+            ),
             field.image.id(),
         ),
         _ => (Vec4::ZERO, Vec4::ZERO, textures.trail_neutral.id()),
@@ -727,9 +1086,14 @@ pub(crate) fn publish_ground(
                 field.origin.x,
                 field.origin.y,
                 field.extent,
-                field.mean_transmittance.clamp(0.0, 1.0),
+                quantize(field.mean_transmittance.clamp(0.0, 1.0), PUBLISH_STEP),
             ),
-            Vec4::new(field.light.x, field.light.y, field.light.z, 1.0),
+            Vec4::new(
+                quantize(field.light.x, PUBLISH_STEP),
+                quantize(field.light.y, PUBLISH_STEP),
+                quantize(field.light.z, PUBLISH_STEP),
+                1.0,
+            ),
             field.image.id(),
         ),
         _ => (Vec4::ZERO, Vec4::ZERO, textures.cloud_neutral.id()),
@@ -738,6 +1102,9 @@ pub(crate) fn publish_ground(
     let same = last.is_some_and(|prev| {
         prev.snow == snow_params
             && prev.snow_b == snow_b
+            && prev.snow_planes == snow_planes
+            && prev.snow_perennial == snow_perennial
+            && prev.snow_perennial_b == snow_perennial_b
             && prev.trail == trail_params
             && prev.trail_b == trail_b
             && prev.cloud == cloud_params
@@ -749,7 +1116,6 @@ pub(crate) fn publish_ground(
     if same {
         return;
     }
-
     let Some(mut material) = materials.get_mut(&layers.material) else {
         return;
     };
@@ -772,6 +1138,9 @@ pub(crate) fn publish_ground(
     }
     material.params.snow = snow_params;
     material.params.snow_b = snow_b;
+    material.params.snow_planes = snow_planes;
+    material.params.snow_perennial = snow_perennial;
+    material.params.snow_perennial_b = snow_perennial_b;
     material.params.trail = trail_params;
     material.params.trail_b = trail_b;
     material.params.cloud = cloud_params;
@@ -780,6 +1149,9 @@ pub(crate) fn publish_ground(
         material: material_id,
         snow: snow_params,
         snow_b,
+        snow_planes,
+        snow_perennial,
+        snow_perennial_b,
         trail: trail_params,
         trail_b,
         cloud: cloud_params,
@@ -1112,6 +1484,10 @@ mod tests {
         }
         assert!(map.cover_cell(IVec2::new(12, -200)));
         assert!(!map.cover_cell(IVec2::new(12, -200)));
+        assert_eq!(map.at_cell(IVec2::new(12, -200)), 1.0);
+        assert!(map.uncover_cell(IVec2::new(12, -200)));
+        assert_eq!(map.at_cell(IVec2::new(12, -200)), 0.0);
+        assert!(!map.uncover_cell(IVec2::new(12, -200)));
     }
 
     #[test]
@@ -1320,5 +1696,110 @@ mod tests {
         );
         assert!(TERRAIN_CHUNK_WGSL.contains("params.trail.w > 0.5"));
         assert!(TERRAIN_CHUNK_WGSL.contains("params.cloud_b.w > 0.5"));
+        assert!(TERRAIN_CHUNK_WGSL.contains("perennial_snow_depth"));
+    }
+
+    #[test]
+    fn perennial_zone_blankets_peaks_and_leaves_valley_clear() {
+        let zone = PerennialSnowZone {
+            polygon: vec![
+                Vec2::new(-56.0, -56.0),
+                Vec2::new(56.0, -56.0),
+                Vec2::new(640.0, -1650.0),
+                Vec2::new(640.0, -1770.0),
+                Vec2::new(-1800.0, -1770.0),
+            ],
+            depth_m: 0.42,
+            min_depth_m: 0.10,
+            edge_feather_m: 48.0,
+            min_height_m: 44.0,
+            full_height_m: 105.0,
+        };
+        let (planes, count) = zone.half_planes();
+        assert_eq!(count, 5);
+        assert!(planes[0].w > 0.5);
+        // Concórdia fica seca.
+        assert_eq!(zone.depth_at(Vec2::new(0.0, 0.0), 38.7), 0.0);
+        // Cume alto nos Picos Gelados fica com o manto pleno.
+        let summit = zone.depth_at(Vec2::new(-12.0, -290.0), 110.0);
+        assert!(
+            (summit - 0.42).abs() < 0.01,
+            "cume nos Picos deve ter ~0.42 m: {summit}"
+        );
+        // Sopé intermédio tem manto parcial positivo.
+        let foothills = zone.depth_at(Vec2::new(0.0, -156.0), 70.0);
+        assert!(
+            foothills > 0.12 && foothills < 0.38,
+            "sopé intermédio: {foothills}"
+        );
+    }
+
+    #[test]
+    fn perennial_snow_persists_under_summer_warmth_and_zone_only_keeps_valley_dry() {
+        let mut app = App::new();
+        let mut images = Assets::<Image>::default();
+        ensure_textures(app.world_mut(), &mut images);
+        // Plano alto (120 m) sobre todo o terreno de teste.
+        let grid =
+            crate::brush::BrushGrid::new(vec![u16::MAX; 4], 2, 2, 1024.0, 120.0, 0.0).unwrap();
+        let perennial = PerennialSnow {
+            zones: vec![PerennialSnowZone {
+                polygon: vec![
+                    Vec2::new(-400.0, -400.0),
+                    Vec2::new(400.0, -400.0),
+                    Vec2::new(400.0, -50.0),
+                    Vec2::new(-400.0, -50.0),
+                ],
+                depth_m: 0.40,
+                min_depth_m: 0.10,
+                edge_feather_m: 30.0,
+                min_height_m: 44.0,
+                full_height_m: 100.0,
+            }],
+        };
+        app.insert_resource(images)
+            .init_resource::<Time<Real>>()
+            .insert_resource(TerrainRuntime {
+                grid: grid.into(),
+                spec: Default::default(),
+                roads: Vec::new(),
+                water: Vec::new(),
+                pads: Vec::new(),
+                paving: Default::default(),
+                voxel: Default::default(),
+                deltas: Default::default(),
+                paint: Default::default(),
+                splat_tuning: Default::default(),
+            })
+            .insert_resource(perennial)
+            .insert_resource(SnowFocus {
+                xz: Vec2::new(0.0, -80.0),
+            })
+            .insert_resource(SnowClimate {
+                enabled: true,
+                snowfall_mm_h: 2.0,
+                rain_mm_h: 0.0,
+                temperature_c: -4.0,
+                wind_ms: Vec2::ZERO,
+                sun: 0.5,
+                game_dt: 120.0,
+                fall_gain: 8.0,
+                snow_zone_only: true,
+            })
+            .add_systems(Update, simulate_snow);
+        app.update();
+        let state = app.world().resource::<SnowState>();
+        assert!(state.draws());
+        assert!(
+            state.depth_at(Vec2::new(0.0, -200.0)) >= 0.39,
+            "pico perene mantém neve profunda: {}",
+            state.depth_at(Vec2::new(0.0, -200.0))
+        );
+        assert!(
+            state.depth_at(Vec2::new(0.0, 80.0)) < 0.01,
+            "vale fora da zona mantém-se seco em snow_zone_only: {}",
+            state.depth_at(Vec2::new(0.0, 80.0))
+        );
+        assert_eq!(state.reference_depth(), 0.0);
     }
 }

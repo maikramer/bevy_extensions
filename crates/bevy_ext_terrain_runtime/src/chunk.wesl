@@ -99,6 +99,12 @@ struct TerrainChunkParams {
     // snow_b = profundidade de referência fora da janela, escala da
     // codificação (d = v² · y), ganho do levantamento.
     snow_b: vec4<f32>,
+    // snow_planes = planos internos da zona de neve perene (nx, nz, d, ativo).
+    snow_planes: array<vec4<f32>, 6>,
+    // snow_perennial = (profundidade máx, borda m, cota mín, cota plena).
+    snow_perennial: vec4<f32>,
+    // snow_perennial_b = (profundidade mín, nº planos ativos, 0, 0).
+    snow_perennial_b: vec4<f32>,
     trail: vec4<f32>,
     trail_b: vec4<f32>,
     cloud: vec4<f32>,
@@ -226,6 +232,12 @@ fn hermite(edge0: f32, edge1: f32, x: f32) -> f32 {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// Normalização segura contra vetores nulos/degenerados em costuras de LOD ou slivers.
+fn safe_normalize(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len2 = dot(v, v);
+    return select(fallback, v * inverseSqrt(len2), len2 > 1e-8);
+}
+
 // Neve que assenta na face. Parede (normal_y baixo) fica quase seca.
 // Igual a `ground::facing_snow`.
 fn facing_snow(coverage: f32, normal_y: f32) -> f32 {
@@ -260,20 +272,52 @@ fn map_level(slot: u32, b: u32, uv: vec2<f32>) -> vec4<f32> {
     }
 }
 
-/// Profundidade do manto em `xz`, m. Junto à borda da janela funde com a
-/// referência (o pack de um plano aberto), que vale também fora dela.
-fn snow_depth_at(slot: u32, params: TerrainChunkParams, xz: vec2<f32>) -> f32 {
+/// Profundidade da neve perene (m) fora ou na borda da janela de simulação.
+fn perennial_snow_depth(world_pos: vec3<f32>, params: TerrainChunkParams) -> f32 {
+    let count = u32(params.snow_perennial_b.y + 0.5);
+    if (count < 3u || params.snow_perennial.x <= 0.0) {
+        return 0.0;
+    }
+    var dist_in = 1.0e9;
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        if (i >= count) {
+            break;
+        }
+        let pl = params.snow_planes[i];
+        dist_in = min(dist_in, pl.x * world_pos.x + pl.y * world_pos.z + pl.z);
+    }
+    let feather = max(params.snow_perennial.y, 1.0);
+    if (dist_in < -16.0) {
+        return 0.0;
+    }
+    let jitter = (vnoise(world_pos.xz * 0.025 + vec2<f32>(11.7, 23.1)) - 0.5) * 24.0;
+    let edge_k = hermite(0.0, feather, dist_in + jitter);
+    if (edge_k <= 0.0) {
+        return 0.0;
+    }
+    let min_h = params.snow_perennial.z;
+    let full_h = max(params.snow_perennial.w, min_h + 1.0);
+    let base_k = hermite(min_h - 6.0, min_h + 6.0, world_pos.y + jitter * 0.2);
+    let elev_k = hermite(min_h, full_h, world_pos.y + jitter * 0.25);
+    let depth = mix(params.snow_perennial_b.x, params.snow_perennial.x, elev_k);
+    return edge_k * base_k * depth;
+}
+
+/// Profundidade do manto em `world_pos`, m. Junto à borda da janela funde com a
+/// referência (e a neve perene), que valem também fora dela.
+fn snow_depth_at(slot: u32, params: TerrainChunkParams, world_pos: vec3<f32>) -> f32 {
     if (params.snow.w < 0.5) {
         return 0.0;
     }
     let span = max(params.snow.z * SNOW_CELLS, 1e-3);
-    let uv = (xz - params.snow.xy) / span;
+    let uv = (world_pos.xz - params.snow.xy) / span;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     let inside_k = hermite(0.0, 0.06, edge);
-    var d = params.snow_b.x;
+    let far_d = max(params.snow_b.x, perennial_snow_depth(world_pos, params));
+    var d = far_d;
     if (inside_k > 0.0) {
         let v = map_level(slot, B_SNOW, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))).r;
-        d = mix(params.snow_b.x, v * v * params.snow_b.y, inside_k);
+        d = mix(far_d, v * v * params.snow_b.y, inside_k);
     }
     return d;
 }
@@ -294,8 +338,8 @@ fn snow_lift_weight(normal_y: f32) -> f32 {
     return hermite(0.35, 0.75, normal_y);
 }
 
-fn snow_surface(slot: u32, params: TerrainChunkParams, xz: vec2<f32>) -> f32 {
-    return snow_relief(xz, snow_depth_at(slot, params, xz));
+fn snow_surface(slot: u32, params: TerrainChunkParams, world_pos: vec3<f32>) -> f32 {
+    return snow_relief(world_pos.xz, snow_depth_at(slot, params, world_pos));
 }
 
 // Pegadas: o raio de vista contra o campo de rastos (`bevy_elements`
@@ -427,15 +471,15 @@ fn vertex(vertex_in: Vertex) -> VertexOutput {
     if (params.snow.w > 0.5 && params.snow_b.z > 0.0) {
         let up = snow_lift_weight(normalize(wn).y);
         if (up > 0.0) {
-            let xz = wp.xz;
-            let lift = snow_surface(slot, params, xz);
+            let p3 = wp.xyz;
+            let lift = snow_surface(slot, params, p3);
             if (lift > 1.0e-4) {
                 // A normal da superfície da neve por diferenças centrais.
                 let e = 0.6;
-                let gx = (snow_surface(slot, params, xz + vec2<f32>(e, 0.0))
-                    - snow_surface(slot, params, xz - vec2<f32>(e, 0.0))) / (2.0 * e);
-                let gz = (snow_surface(slot, params, xz + vec2<f32>(0.0, e))
-                    - snow_surface(slot, params, xz - vec2<f32>(0.0, e))) / (2.0 * e);
+                let gx = (snow_surface(slot, params, p3 + vec3<f32>(e, 0.0, 0.0))
+                    - snow_surface(slot, params, p3 - vec3<f32>(e, 0.0, 0.0))) / (2.0 * e);
+                let gz = (snow_surface(slot, params, p3 + vec3<f32>(0.0, 0.0, e))
+                    - snow_surface(slot, params, p3 - vec3<f32>(0.0, 0.0, e))) / (2.0 * e);
                 wp = vec4<f32>(wp.x, wp.y + lift * up * params.snow_b.z, wp.z, wp.w);
                 let k = up * params.snow_b.z * hermite(0.0, 0.05, lift);
                 wn = normalize(normalize(wn) - vec3<f32>(gx, 0.0, gz) * k);
@@ -523,15 +567,30 @@ fn fragment(
     // Achatamento por distância: perto vê-se o material, longe vê-se cor.
     let view_dist = distance(world, view.world_position.xyz);
     let flat_mix = mix(FLAT_MIN, 1.0, smoothstep(FLAT_NEAR, FLAT_FAR, view_dist));
-    let tile_mix = smoothstep(0.30, 0.70, vnoise(world.xz / 40.0)) * ANTI_TILE_MIX;
+    // Desliga gradualmente a 2.ª amostra anti-tile antes de `FLAT_SKIP` (economiza
+    // até 3 fetches extras por camada em média-longa distância sem pop visual).
+    let tile_mix = smoothstep(0.30, 0.70, vnoise(world.xz / 40.0))
+        * ANTI_TILE_MIX
+        * (1.0 - smoothstep(0.60, 0.92, flat_mix));
 
     var albedo = vec3<f32>(0.0);
     var rough = 0.0;
     var ao = 0.0;
     var wsum = 0.0;
     // Frame tangente derivado da normal geométrica (projeção top-down).
-    let ng = normalize(normal);
+    let ng = safe_normalize(normal, vec3<f32>(0.0, 1.0, 0.0));
     var n_world = vec3<f32>(0.0);
+    // Com uma única camada ativa, o fator de height-bias cancela na normalização
+    // `albedo / wsum`: pular `B_HEIGHT` economiza 1 fetch/pixel com bit-identidade.
+    let multi_layer = (ws[1] / wtop) > WEIGHT_EPSILON;
+    let detail_active = flat_mix < FLAT_SKIP;
+    // Parede vertical onde `sheer` é garantidamente 1.0: o triplanar sobrescreve
+    // 100% de albedo/rough/normal, então o chão só precisa do flat splat para
+    // `biome_green`/`floor_warmth` (corta >50% dos fetches em falésias íngremes).
+    let wall_certain = params.walls_a.x < 0.70
+        && (1.0 - abs(ng.y)) * 0.87 >= (params.walls_a.x + 0.28)
+        && u32(params.world.w) < LAYERS;
+    let floor_detail = detail_active && !wall_certain;
 
     for (var k = 0u; k < 4u; k++) {
         let wk = ws[k] / wtop;
@@ -539,12 +598,20 @@ fn fragment(
             continue;
         }
         let li = ids[k];
+        if (wall_certain) {
+            albedo += wk * params.flats[li].rgb;
+            rough += wk * params.roughs[li].x;
+            ao += wk;
+            n_world += wk * ng;
+            wsum += wk;
+            continue;
+        }
         let t = params.tiles[li].x;
         let uv_t = world.xz / t;
         let gx = wdx / t;
         let gy = wdy / t;
         var tex = params.flats[li].rgb;
-        if (flat_mix < FLAT_SKIP) {
+        if (floor_detail) {
             var c = layer_albedo(slot, li, uv_t, gx, gy);
             if (tile_mix > 0.01) {
                 // Desvio por camada: duas camadas nunca alinham o 2.º padrão.
@@ -554,12 +621,15 @@ fn fragment(
             }
             tex = c * params.tints[li].rgb;
         }
-        // Height-bias CONTÍNUO: multiplicador com piso — a camada alta ganha
-        // peso na fronteira, a baixa perde um pouco, NINGUÉM colapsa.
-        let h = map_sample(slot, B_HEIGHT + 2u * li, uv_t, gx, gy).r;
-        let wb = wk * max(1.0 + HEIGHT_BIAS * (h - 0.5), HEIGHT_BIAS_MIN);
+        // Height-bias CONTÍNUO: multiplicador com piso — só necessário quando há
+        // mistura entre ≥2 camadas ativas.
+        var wb = wk;
+        if (multi_layer) {
+            let h = map_sample(slot, B_HEIGHT + 2u * li, uv_t, gx, gy).r;
+            wb = wk * max(1.0 + HEIGHT_BIAS * (h - 0.5), HEIGHT_BIAS_MIN);
+        }
         albedo += wb * mix(tex, params.flats[li].rgb, flat_mix);
-        if (params.roughs[li].y > 0.0) {
+        if (floor_detail && params.roughs[li].y > 0.0) {
             let rmap = map_sample(slot, B_ROUGH + 2u * li, uv_t, gx, gy).r;
             let rinv = select(rmap, 1.0 - rmap, params.roughs[li].z > 0.5);
             rough += wb * mix(params.roughs[li].x, rinv, params.roughs[li].y);
@@ -569,7 +639,7 @@ fn fragment(
         var cavity = map_sample(slot, B_AO + 2u * li, uv_t, gx, gy).r;
         wsum += wb;
         let kd = 1.0 - flat_mix;
-        if (flat_mix < FLAT_SKIP) {
+        if (floor_detail) {
             let nm = map_sample(slot, B_NORMAL + 2u * li, uv_t, gx, gy).rgb * 2.0 - 1.0;
             let row_sign = params.roughs[li].w;
             var slope = nm.xy * vec2<f32>(1.0, row_sign) / max(nm.z, 0.35);
@@ -586,7 +656,7 @@ fn fragment(
                 cavity = mix(cavity, map_sample(slot, B_AO + 2u * li, uv2, dx2, dy2).r, tile_mix);
             }
             let offset = vec3<f32>(slope.x, 0.0, slope.y);
-            n_world += wb * normalize(ng + (offset - ng * dot(offset, ng)) * (1.45 * kd));
+            n_world += wb * safe_normalize(ng + (offset - ng * dot(offset, ng)) * (1.45 * kd), ng);
         } else {
             n_world += wb * ng;
         }
@@ -618,6 +688,11 @@ fn fragment(
     // ── Cliff walls, overhangs & cave mouths: 3-axis triplanar PBR + warped strata ─
     var wall_n = n_detail;
     var tri_mix = 0.0;
+    var edit_exposure = 0.0;
+    @if(VERTEX_COLORS)
+    {
+        edit_exposure = clamp(in.color.g, 0.0, 1.0);
+    }
     if (params.walls_a.x < 1.0) {
         let geom_n = ng;
         let slope = clamp(1.0 - abs(geom_n.y), 0.0, 1.0);
@@ -836,6 +911,24 @@ fn fragment(
         }
     }
 
+    // ── Solo recém-exposto por edição viva (`DeltaGrid` → `in.color.g`, contrato #29) ─
+    // Terreno intocado traz `edit_exposure = 0.0` (caminho bit-idêntico).
+    var edit_n_offset = vec3<f32>(0.0);
+    if (edit_exposure > 0.004) {
+        let edit_k = edit_exposure * mix(0.35, 1.0, detail_k);
+        let grain = vnoise(world.xz * 3.8) * 0.65 + vnoise(world.xz * 11.4) * 0.35;
+        let fresh_tint = mix(vec3<f32>(0.72, 0.68, 0.63), vec3<f32>(0.88, 0.84, 0.78), grain);
+        albedo *= mix(vec3<f32>(1.0), fresh_tint, edit_k * 0.72);
+        rough = mix(rough, clamp(rough + 0.12, 0.58, 0.98), edit_k * 0.5);
+        if (detail_k > 0.05) {
+            let ex = vnoise((world.xz + vec2<f32>(0.15, 0.0)) * 7.5)
+                - vnoise((world.xz - vec2<f32>(0.15, 0.0)) * 7.5);
+            let ez = vnoise((world.xz + vec2<f32>(0.0, 0.15)) * 7.5)
+                - vnoise((world.xz - vec2<f32>(0.0, 0.15)) * 7.5);
+            edit_n_offset = vec3<f32>(-ex, 0.0, -ez) * (0.34 * edit_exposure * detail_k);
+        }
+    }
+
     // ── Chuva: chão molhado (r3) ────────────────────────────────────────────
     // `walls_b.w` transporta a chuva (0..1, publisher `terrain_rain_wetness`).
     // Molhar = escurecer o albedo (água absorve) e abrir um gloss de poça no
@@ -868,7 +961,8 @@ fn fragment(
     // e aquece o chão (sun_drive + daycycle_drive) e o tint compunha-se
     // duas vezes. `sun_dir`/`day_tint` continuam no uniform por compatibilidade
     // de layout (e para o `viber.debug.ground{...}`) mas já não são lidos.
-    var n = normalize(mix(normalize(n_detail + shore_n_offset), wall_n, clamp(tri_mix, 0.0, 1.0)));
+    let floor_n = safe_normalize(n_detail + shore_n_offset + edit_n_offset, ng);
+    var n = safe_normalize(mix(floor_n, wall_n, clamp(tri_mix, 0.0, 1.0)), ng);
 
     // Manto e rastos. Flag a 0: não se amostra e o albedo fica o de hoje.
     var snow_k = 0.0;
@@ -877,9 +971,9 @@ fn fragment(
     var trail_open = 1.0;
     var trail_lit = 1.0;
     var snow_cav = 0.0;
-    let geo_n = normalize(normal);
+    let geo_n = safe_normalize(normal, vec3<f32>(0.0, 1.0, 0.0));
     if (params.snow.w > 0.5) {
-        let depth = snow_depth_at(slot, params, world.xz);
+        let depth = snow_depth_at(slot, params, world);
         snow_d = snow_relief(world.xz, depth);
         // Depressões do relevo (vale de duna) mais azuis: sob luz difusa é a
         // pista que mostra o volume.
@@ -964,7 +1058,10 @@ fn fragment(
     pbr_input.world_position = in.world_position;
     // A `world_normal` alimenta o normal-offset bias das sombras — normalizada,
     // com o flip de faces (cull off: a barriga dos overhangs é vista por dentro).
-    pbr_input.world_normal = normalize(select(-in.world_normal, in.world_normal, is_front));
+    pbr_input.world_normal = safe_normalize(
+        select(-in.world_normal, in.world_normal, is_front),
+        vec3<f32>(0.0, 1.0, 0.0),
+    );
     pbr_input.N = n;
     // Opaco (alpha mode 0) + receptor de fog da câmara.
     pbr_input.material.flags = STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;

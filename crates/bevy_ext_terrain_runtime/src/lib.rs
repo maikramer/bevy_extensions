@@ -42,6 +42,7 @@ pub mod cut;
 pub mod decal;
 pub mod delta;
 pub mod features;
+mod river_current;
 pub mod ocean;
 pub mod ground;
 pub mod heightmap;
@@ -57,6 +58,7 @@ pub mod plugin;
 pub mod profiling;
 pub mod roads;
 pub mod runtime;
+pub mod settings;
 pub mod shore_rocks;
 pub mod spec;
 pub mod splat;
@@ -69,12 +71,15 @@ pub mod water_obstacles;
 pub mod water_waves;
 
 pub use brush::{BrushGrid, BrushMode};
-pub use cliffs::{CliffMask, CliffProfile, CliffSide, CliffSpec, sharpen_terrain};
+pub use cliffs::{
+    CliffMask, CliffProfile, CliffSide, CliffSpec, SharedCliffMask, sharpen_terrain,
+};
 pub use cut::CutSpec;
 pub use decal::{GroundDecalSpec, ground_decal_mesh};
 pub use delta::{DeltaGrid, EditedBase, TerrainEdit, TerrainEditQueue};
 pub use ground::{
-    GroundCloudField, GroundTrailField, SnowClimate, SnowFocus, SnowSeed, SnowShelter, SnowState,
+    GroundCloudField, GroundTrailField, PerennialSnow, PerennialSnowZone, SnowClimate, SnowFocus,
+    SnowSeed, SnowShelter, SnowState,
 };
 pub use heightmap::HeightMapU16;
 pub use host::StreamingBoost;
@@ -84,10 +89,16 @@ pub use pads::ResolvedPad;
 pub use paint::PaintGrid;
 pub use paths::{chaikin_smooth, resample};
 pub use plateau::PlateauSpec;
-pub use plugin::{TerrainPlugin, TerrainSet};
+pub use plugin::{
+    ChunkLodState, ColumnColliderTask, ColumnMeshBudget, ColumnTask, TerrainPlugin, TerrainSet,
+};
 pub use profiling::{Group, timed};
 pub use roads::{RoadNetworkSpec, RoadPath, RoadProfile, RoadSpec, SegmentSpec, WaySpec};
 pub use runtime::{PendingTerrain, TerrainCollect, TerrainFeaturesPlugin, TerrainRuntime};
+pub use settings::{
+    MAX_RENDER_DISTANCE_M, MIN_RENDER_DISTANCE_M, TerrainStreamingSettings, TerrainViewerAnchor,
+    sync_terrain_viewer_anchor,
+};
 pub use shore_rocks::ShoreRocksSpec;
 pub use spec::{TerrainPadSpec, TerrainSpec, TerrainTint};
 pub use voxel::{

@@ -16,4 +16,4 @@ pub use spawn::{
     VoxelBoxSpec, VoxelChunk, VoxelLodShape, VoxelSpawnStats, build_box_mesh, column_boxes,
     lod_shape, spawn_voxel_columns,
 };
-pub(crate) use spawn::{spawn_box_entity, spawn_column};
+pub(crate) use spawn::spawn_box_entity;

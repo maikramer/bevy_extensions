@@ -8,11 +8,12 @@
 //   COLOR.rgb = body water color, COLOR.a = geometric outer skirt fade mask
 //   UV_0.x    = extinction murkiness (`opacity`)
 //   UV_0.y    = baked vertical bed column (fallback when prepass unavailable)
-//   UV_1.xy   = surface flow velocity `(vx, vz)` m/s (`> 3.9` or tilted normal = waterfall)
+//   UV_1.xy   = surface flow velocity `(vx, vz)` m/s
 //   TANGENT   = river hydraulics, RAW (not a tangent frame; rivers with a wetted
 //               section only — `bevy_ext_water::hydro`):
 //               x = distance to the wetted bank (m), y = section Froude number,
 //               z = eddy/backwater strength (0..1), w = open side (1 = no bank)
+//               Falling sheet: (across in metres, -2, flight fraction, travel time in seconds).
 
 import bevy_pbr::render::forward_io::{Vertex, UncompressedVertex, VertexOutput, FragmentOutput, decompress_vertex};
 import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
@@ -42,6 +43,7 @@ struct WaterUniforms {
     wind_params: vec4<f32>,
     // (pass_mode [0=absorb, 1=surface_add], caustic_gain, scatter_gain, ocean)
     pass_params: vec4<f32>,
+    fall_volume: vec4<f32>,
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> water_params: WaterUniforms;
@@ -75,6 +77,12 @@ const SHORE_FEATHER_M: f32 = 0.14;
 const VERTEX_WAVE_GAIN: f32 = 0.18;
 const PI: f32 = 3.141592653589793;
 const MOON_ELEVATION_DEG: f32 = 52.0;
+// Lake, ocean or unmeasured river reach. Only a falling sheet carries -2.
+const NO_RIVER_SECTION: vec4<f32> = vec4<f32>(99.0, -1.0, 0.0, 0.0);
+
+fn is_falling_sheet(hydro: vec4<f32>) -> bool {
+    return hydro.y < -1.5;
+}
 
 // ── Noise & solar fallbacks ─────────────────────────────────────────────────
 
@@ -147,15 +155,17 @@ fn sky_direction(elevation_deg: f32, azimuth_deg: f32) -> vec3<f32> {
 // ── Multi-component Gerstner trochoidal swells + interactive wave field ──────
 
 fn active_wind() -> vec3<f32> {
-    let wx = select(CFG_WIND_X, water_params.wind_params.x, water_params.wind_params.z > 0.0);
-    let wz = select(CFG_WIND_Z, water_params.wind_params.y, water_params.wind_params.z > 0.0);
-    let ws = select(CFG_WIND_STRENGTH, water_params.wind_params.z, water_params.wind_params.z > 0.0);
-    return vec3<f32>(wx, wz, clamp(ws, 0.08, 3.0));
+    return vec3<f32>(water_params.wind_params.xy, clamp(water_params.wind_params.z, 0.0, 3.0));
+}
+
+fn wind_direction(wind: vec2<f32>) -> vec2<f32> {
+    let dir = wind + vec2<f32>(1e-4, 0.0);
+    let speed = length(dir);
+    return select(vec2<f32>(1.0, 0.0), dir / max(speed, 1e-6), speed > 1e-6);
 }
 
 fn active_amp() -> f32 {
-    let wa = water_params.wind_params.w;
-    return select(CFG_WAVE_AMP, wa, wa > 0.01);
+    return max(water_params.wind_params.w, 0.0);
 }
 
 fn active_time() -> f32 {
@@ -189,12 +199,13 @@ fn sample_interactive_wave(world_xz: vec2<f32>) -> vec4<f32> {
 struct DomainInfo {
     bank_grad: vec3<f32>,
     flow: vec2<f32>,
+    plunge: f32,
 };
 
 fn sample_domain_info(world_xz: vec2<f32>, fallback_flow: vec2<f32>) -> DomainInfo {
     let uvm = window_uv_mask(world_xz, 6.0);
     if uvm.z <= 0.001 {
-        return DomainInfo(vec3<f32>(0.0), fallback_flow);
+        return DomainInfo(vec3<f32>(0.0), fallback_flow, 0.0);
     }
     let uv = clamp(uvm.xy, vec2<f32>(0.0), vec2<f32>(1.0));
     let win_mask = uvm.z;
@@ -205,7 +216,7 @@ fn sample_domain_info(world_xz: vec2<f32>, fallback_flow: vec2<f32>) -> DomainIn
     let dz = max(textureSampleLevel(domain_tex, domain_sampler, clamp(uv + vec2<f32>(0.0, step_uv), vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).x, 0.0);
     let bank_grad = vec3<f32>(d0, dx - d0, dz - d0) * win_mask;
     let flow = mix(fallback_flow, dom.yz, win_mask * smoothstep(0.0, 0.04, dom.x));
-    return DomainInfo(bank_grad, flow);
+    return DomainInfo(bank_grad, flow, dom.w * win_mask);
 }
 
 // Returns `(signed_dist_m, obs_nx, obs_nz, obs_radius_m)` from `obstacle_tex`.
@@ -224,10 +235,15 @@ fn sample_obstacle(world_xz: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(signed_dist, n.x, n.y, max(obs.w, 0.25));
 }
 
-// Returns `(dx, dy, dz, steepness)` for 4 directional Gerstner trochoidal wave trains.
-fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
+// Displacement and height gradient of the four directional Gerstner waves.
+struct Swell {
+    height: f32,
+    slope: vec2<f32>,
+};
+
+fn gerstner_swell(p: vec2<f32>, t: f32) -> Swell {
     let w = active_wind();
-    let wdir = normalize(w.xy + vec2<f32>(1e-4, 0.0));
+    let wdir = wind_direction(w.xy);
     let strength = w.z;
     let amp = active_amp();
     let speed = 0.68 + 0.45 * strength;
@@ -244,8 +260,8 @@ fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
     let d3 = vec2<f32>(wdir.x * 0.292 - wdir.y * 0.956, wdir.x * 0.956 + wdir.y * 0.292);
 
     let gain = VERTEX_WAVE_GAIN * (0.45 + 0.40 * clamp(strength, 0.2, 2.2)) * amp;
-    var disp = vec3<f32>(0.0);
-    var steep = 0.0;
+    var height = 0.0;
+    var slope = vec2<f32>(0.0);
 
     // Wave train 0
     {
@@ -254,8 +270,8 @@ fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
         let ph = dot(q, d0) * k - t * sqrt(9.81 * k) * 0.42 * speed;
         let c = cos(ph);
         let s = sin(ph);
-        disp += vec3<f32>(d0.x * a * 0.55 * c, a * s, d0.y * a * 0.55 * c);
-        steep += clamp(k * a * c, -0.5, 1.0);
+        height += a * s;
+        slope += d0 * (k * a * c);
     }
     // Wave train 1
     {
@@ -264,8 +280,8 @@ fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
         let ph = dot(q, d1) * k + t * sqrt(9.81 * k) * 0.36 * speed;
         let c = cos(ph);
         let s = sin(ph);
-        disp += vec3<f32>(d1.x * a * 0.52 * c, a * s, d1.y * a * 0.52 * c);
-        steep += clamp(k * a * c, -0.5, 1.0);
+        height += a * s;
+        slope += d1 * (k * a * c);
     }
     // Wave train 2
     {
@@ -274,8 +290,8 @@ fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
         let ph = dot(q, d2) * k - t * sqrt(9.81 * k) * 0.32 * speed;
         let c = cos(ph);
         let s = sin(ph);
-        disp += vec3<f32>(d2.x * a * 0.48 * c, a * s, d2.y * a * 0.48 * c);
-        steep += clamp(k * a * c, -0.5, 1.0);
+        height += a * s;
+        slope += d2 * (k * a * c);
     }
     // Wave train 3
     {
@@ -284,16 +300,16 @@ fn gerstner_swell(p: vec2<f32>, t: f32) -> vec4<f32> {
         let ph = dot(q, d3) * k + t * sqrt(9.81 * k) * 0.29 * speed;
         let c = cos(ph);
         let s = sin(ph);
-        disp += vec3<f32>(d3.x * a * 0.45 * c, a * s, d3.y * a * 0.45 * c);
-        steep += clamp(k * a * c, -0.5, 1.0);
+        height += a * s;
+        slope += d3 * (k * a * c);
     }
 
-    return vec4<f32>(disp, clamp(steep * 0.45 + 0.35, 0.0, 1.0));
+    return Swell(height, slope);
 }
 
 fn wave_height(p: vec2<f32>, t: f32) -> f32 {
     let w = active_wind();
-    let wdir = normalize(w.xy + vec2<f32>(1e-4, 0.0));
+    let wdir = wind_direction(w.xy);
     let strength = w.z;
     let speed = 0.7 + 0.5 * strength;
 
@@ -324,13 +340,17 @@ fn wave_height(p: vec2<f32>, t: f32) -> f32 {
 // without UV stretching.
 fn advected_capillary_height(p: vec2<f32>, flow: vec2<f32>, t: f32) -> f32 {
     let w = active_wind();
-    let wdir = normalize(w.xy + vec2<f32>(1e-4, 0.0));
-    let speed = length(flow);
-    if speed < 0.05 {
-        let swell = wave_height(p, t) * 0.08;
+    let wdir = wind_direction(w.xy);
+    let current = smoothstep(0.02, 0.32, length(flow));
+    let swell = wave_height(p, t) * mix(0.08, 0.048, current);
+    var wind_detail = 0.0;
+    if current < 1.0 {
         let micro = fbm(p * 2.8 + wdir * t * 0.48, -wdir * t * 0.20) * 0.048;
         let detail = (value_noise(p * 7.6 - wdir * t * 0.92) - 0.5) * 0.024;
-        return swell + micro + detail;
+        wind_detail = micro + detail;
+        if current == 0.0 {
+            return swell + wind_detail;
+        }
     }
     let cycle = 1.65;
     let p0 = fract(t / cycle);
@@ -349,7 +369,34 @@ fn advected_capillary_height(p: vec2<f32>, flow: vec2<f32>, t: f32) -> f32 {
             + (value_noise(uv1 * 6.4 + vec2<f32>(5.2, 13.7)) - 0.5) * 0.028;
         cap += n1 * w1;
     }
-    return cap + wave_height(p - flow * 0.12 * t, t) * 0.048;
+    return swell + mix(wind_detail, cap, current);
+}
+
+// Project onto the local flow within overlapping 3 m patches. Projecting the
+// absolute world position amplifies tiny changes in direction across a bend.
+fn river_wave(p: vec2<f32>, axis: vec2<f32>, phase: f32) -> f32 {
+    let cell = floor(p / 3.0);
+    let local = fract(p / 3.0);
+    let blend = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), local);
+    var wave = 0.0;
+    for (var z = 0; z < 2; z += 1) {
+        for (var x = 0; x < 2; x += 1) {
+            let corner = vec2<f32>(f32(x), f32(z));
+            let weight = mix(vec2<f32>(1.0) - blend, blend, corner);
+            let angle = dot((local - corner) * 3.0, axis) * 4.2
+                + 2.0 * PI * hash21(cell + corner) + phase;
+            wave += weight.x * weight.y * cos(angle);
+        }
+    }
+    return wave;
+}
+
+fn foam_lace_at(p: vec2<f32>, t: f32) -> f32 {
+    let ridge = abs(fbm(p * 3.0, vec2<f32>(t * 0.14, -t * 0.10)));
+    let web = pow(clamp(1.0 - ridge * 2.5, 0.0, 1.0), 1.6);
+    let coarse = value_noise(p * 6.2 + vec2<f32>(t * 0.18, -t * 0.14));
+    let fine = value_noise(p * 14.5 + vec2<f32>(-t * 0.25, t * 0.21));
+    return clamp(web * smoothstep(0.24, 0.72, coarse) + smoothstep(0.62, 0.92, fine) * 0.58, 0.0, 1.0);
 }
 
 // High-frequency raindrop micro-rings for storm atmosphere.
@@ -369,7 +416,8 @@ fn rain_ripple_ring_slope(p: vec2<f32>, t: f32, rain: f32) -> vec2<f32> {
                 let delta = p - center;
                 let dist = length(delta);
                 let ring_r = phase * 0.42;
-                let band = exp(-pow((dist - ring_r) * 18.0, 2.0));
+                let ring_offset = (dist - ring_r) * 18.0;
+                let band = exp(-(ring_offset * ring_offset));
                 let life = (1.0 - phase) * smoothstep(0.0, 0.12, phase);
                 let dir = delta / max(dist, 1e-3);
                 acc += dir * (band * life * sin((dist - ring_r) * 38.0) * 0.32 * rain);
@@ -459,11 +507,9 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     {
         let t = active_time();
         var v_flow = vec2<f32>(0.0);
-        var flow_speed = 0.0;
         @if(VERTEX_UVS_B)
         {
             v_flow = vertex.uv_b;
-            flow_speed = length(v_flow);
         }
         var baked_depth = 1.5;
         @if(VERTEX_UVS_A)
@@ -471,36 +517,37 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
             baked_depth = vertex.uv.y;
         }
         let geom_n = normalize(out.world_normal);
-        let is_waterfall = (flow_speed > 5.4) || (abs(geom_n.y) < 0.68);
+        @if(VERTEX_TANGENTS)
+        let hydro = vertex.tangent;
+        @else
+        let hydro = NO_RIVER_SECTION;
         let flat_damp = smoothstep(0.75, 0.96, abs(geom_n.y));
         let cam_dist = length(view.world_position - out.world_position.xyz);
-        let dist_damp = 1.0 - smoothstep(45.0, 125.0, cam_dist);
+        let detail_damp = 1.0 - smoothstep(45.0, 125.0, cam_dist);
         let edge_mask = smoothstep(0.14, 0.72, vertex.color.a);
         let deep_swell = edge_mask * smoothstep(0.38, 1.35, baked_depth) * flat_damp;
         let mid_wave = edge_mask * smoothstep(0.08, 0.52, baked_depth) * flat_damp;
 
-        if is_waterfall {
-            let ripple = sin(out.world_position.y * 1.4 - t * 8.5 + out.world_position.x * 1.7) * 0.045;
-            out.world_position += vec4<f32>(geom_n * (ripple * dist_damp), 0.0);
-        } else {
-            let swell = gerstner_swell(out.world_position.xz, t);
+        let sheet = is_falling_sheet(hydro);
+        let flight_blend = select(0.0, smoothstep(0.0, 0.40, hydro.w), sheet);
+        if sheet {
+            let ripple = sin(hydro.x * 3.2 + (hydro.w - t) * 11.0) * (0.24 * hydro.z * (1.0 - hydro.z));
+            out.world_position += vec4<f32>(geom_n * (ripple * detail_damp), 0.0);
+        }
+        if flight_blend < 1.0 {
+            let swell = gerstner_swell(out.world_position.xz, t).height;
             let interactive = sample_interactive_wave(out.world_position.xz);
             let obs_v = sample_obstacle(out.world_position.xz);
             let obs_damp = smoothstep(-0.20, 0.25, obs_v.x);
             let obs_impact = max(-dot(v_flow, obs_v.yz), 0.0);
             let bow_rise = clamp(obs_impact, 0.0, 2.5) * 0.028
                 * smoothstep(-0.12, 0.14, obs_v.x)
-                * smoothstep(1.40, 0.08, obs_v.x);
+                * (1.0 - smoothstep(0.08, 1.40, obs_v.x));
             let inter_lift = clamp(interactive.x, -0.18, 0.18) * 0.58;
-            let swell_lift = clamp(swell.y, -0.12, 0.12) * 0.78;
-            let h_lift = ((swell_lift * deep_swell + inter_lift * mid_wave) * obs_damp + bow_rise * mid_wave) * dist_damp;
-            let xz_chop = swell.xz * (deep_swell * dist_damp * obs_damp * 0.45);
-            out.world_position = vec4<f32>(
-                out.world_position.x + xz_chop.x,
-                out.world_position.y + h_lift,
-                out.world_position.z + xz_chop.y,
-                out.world_position.w,
-            );
+            let swell_lift = clamp(swell, -0.12, 0.12) * 0.78;
+            // Keep the large wave fixed in world XZ so hulls sample the same phase.
+            let detail_lift = (inter_lift * obs_damp + bow_rise) * mid_wave * detail_damp;
+            out.world_position.y += (swell_lift * deep_swell + detail_lift) * (1.0 - flight_blend);
         }
     }
 
@@ -547,7 +594,7 @@ fn fragment(
     let t = active_time();
     let world = pbr_input.world_position.xyz;
     let body = pbr_input.material.base_color.rgb;
-    let mask = clamp(pbr_input.material.base_color.a, 0.0, 1.0);
+    var mask = clamp(pbr_input.material.base_color.a, 0.0, 1.0);
 
     var murk = 0.75;
     var baked_depth = 1.6;
@@ -564,7 +611,21 @@ fn fragment(
     }
     let flow_speed = length(flow);
     let geom_n = normalize(pbr_input.N);
-    let is_waterfall = (flow_speed > 5.4) || (abs(geom_n.y) < 0.68);
+    @if(VERTEX_TANGENTS)
+    let hydro = in.world_tangent;
+    @else
+    let hydro = NO_RIVER_SECTION;
+    let is_waterfall = is_falling_sheet(hydro);
+    let flight_blend = select(0.0, smoothstep(0.0, 0.40, hydro.w), is_waterfall);
+    var near_fall = 0.0;
+    if is_waterfall && water_params.fall_volume.w > 0.0 {
+        let local = world - water_params.fall_volume.xyz;
+        let edge = min(local,vec3<f32>(16.0)-local);
+        near_fall = water_params.fall_volume.w * smoothstep(0.0, 1.0, min(edge.x, min(edge.y, edge.z)));
+        // A volume cell can be empty between jets. Keep a continuous core
+        // wherever the analytic sheet still carries water.
+        mask *= 1.0 - 0.16 * near_fall * flight_blend;
+    }
     let slope_t = smoothstep(0.025, 0.26, 1.0 - clamp(abs(geom_n.y), 0.0, 1.0));
     let cam_dist = length(view.world_position - world);
     // Deep ocean is its own optical background. Only near shallows should
@@ -582,15 +643,22 @@ fn fragment(
     @if(DEPTH_PREPASS)
     {
         let raw_depth = prepass_depth(in.position, 0u);
-        if raw_depth > 0.0001 {
+        if raw_depth > 0.0 {
             let ndc = vt::frag_coord_to_ndc(in.position);
             let sample_world = vt::position_ndc_to_world(vec3<f32>(ndc.xy, raw_depth));
-            bed_world = sample_world;
-            ray_thickness = clamp(dot(world - sample_world, to_cam), 0.0, MAX_PATH);
-            vert_depth = max(world.y - sample_world.y, 0.0);
-            if is_waterfall {
-                ray_thickness = clamp(ray_thickness, 0.18, 0.95);
-                vert_depth = max(vert_depth, 0.35);
+            let path = dot(world - sample_world, to_cam);
+            if path > 0.0 {
+                ray_thickness = min(path, MAX_PATH);
+                if path < MAX_PATH {
+                    bed_world = sample_world;
+                    // At grazing angles the depth buffer sees the opposite
+                    // bank, which can stand above this point on a sloping
+                    // river. Use the measured bed column there. The distance
+                    // to the opaque hit still feathers objects at the surface.
+                    let height_delta = max(world.y - sample_world.y, 0.0);
+                    let use_bed = select(0.0, 1.0 - smoothstep(0.08, 0.36, to_cam.y), hydro.y >= 0.0 || is_waterfall);
+                    vert_depth = mix(height_delta, min(baked_depth, path), use_bed);
+                }
             }
         }
     }
@@ -619,15 +687,9 @@ fn fragment(
 
     // River hydraulics from the wetted section (TANGENT, raw). Without it
     // (lakes, legacy rivers) the shallow-depth proxies below stay in charge.
-    var bank_dist = 99.0;
-    var sec_froude = -1.0;
-    var eddy_k = 0.0;
-    @if(VERTEX_TANGENTS)
-    {
-        bank_dist = max(in.world_tangent.x, 0.0);
-        sec_froude = in.world_tangent.y;
-        eddy_k = clamp(in.world_tangent.z, 0.0, 1.0);
-    }
+    let bank_dist = max(hydro.x, 0.0);
+    let sec_froude = hydro.y;
+    let eddy_k = clamp(hydro.z, 0.0, 1.0);
     let has_hydro = sec_froude >= 0.0;
     // Boundary layer measured from the real bank (0–1.6 m), not "shallow water".
     let bank_band = (1.0 - smoothstep(0.25, 1.6, bank_dist)) * smoothstep(0.004, 0.03, vert_depth);
@@ -648,21 +710,40 @@ fn fragment(
     // + boundary-sheared flow advection + shallow swash + obstacle bow/wake ripples + rain micro-rings.
     var surf_normal = geom_n;
     var wave_crest_h = inter_h;
+    var fall_streaks = 0.0;
     if is_waterfall {
-        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(geom_n.y) > 0.92);
-        let tangent_x = normalize(cross(up_ref, geom_n));
-        let tangent_y = cross(geom_n, tangent_x);
-        let rush = world.y * 1.7 + t * 8.0;
-        let streak_a = fbm(vec2<f32>(dot(world, tangent_x) * 1.9, rush), vec2<f32>(0.0, t * 2.5));
-        let streak_b = value_noise(vec2<f32>(dot(world, tangent_x) * 4.5, rush * 1.8));
-        surf_normal = normalize(
-            geom_n
-            + tangent_x * ((streak_a * 0.42 + (streak_b - 0.5) * 0.25) * damp)
-            + tangent_y * ((streak_a * 0.20) * damp),
-        );
+        let horizontal = flow / max(flow_speed, 0.001);
+        let across = vec3<f32>(-horizontal.y, 0.0, horizontal.x);
+        // Sheet coordinates stay attached to the river through bends and over the lip.
+        let cross_m = hydro.x;
+        let broken = smoothstep(0.18, 0.98, hydro.z);
+        let phase = hydro.w - t;
+        let veins = value_noise(vec2<f32>(cross_m * 0.94, phase * 2.2));
+        let ribs = value_noise(vec2<f32>(cross_m * 4.2 + veins * (1.8 + broken), phase * 7.0));
+        let jets = smoothstep(0.43, 0.79, veins * 0.74 + ribs * 0.26);
+        fall_streaks = jets * (0.34 + 0.55 * broken) + broken * ribs * 0.12;
+        // As the sheet stretches it breaks into fine, travelling strands.
+        // Filter them before they become smaller than a pixel.
+        let strand_uv = vec2<f32>(cross_m * 15.0 + ribs * 2.6 + veins * 3.2, phase * 24.0);
+        let footprint = fwidth(strand_uv);
+        let resolved = near_fall * (1.0 - smoothstep(0.45, 1.0, max(footprint.x, footprint.y)));
+        var strand = 0.0;
+        if resolved > 0.0 {
+            strand = (value_noise(strand_uv) - 0.5) * resolved;
+            fall_streaks = clamp(fall_streaks + strand * (0.24 + 0.72 * broken), 0.0, 1.0);
+        }
+        // Use the thickness of each jet along the sightline. The cliff
+        // behind the water can be metres away and is not the back of the jet.
+        let jet_thickness = (0.36 + 1.05 * veins + 0.55 * jets)
+            / max(0.48, abs(dot(geom_n, to_cam)));
+        ray_thickness = mix(ray_thickness, jet_thickness, flight_blend);
+        surf_normal = normalize(geom_n + across * ((ribs - 0.5) * 0.84 + (veins - 0.5) * 0.68 + strand * 0.38) * damp);
     } else {
         let swell = gerstner_swell(world.xz, t);
-        wave_crest_h += swell.y * mix(0.24, 1.0, smoothstep(0.28, 1.10, vert_depth));
+        let swell_mask = smoothstep(0.14, 0.72, mask)
+            * smoothstep(0.38, 1.35, baked_depth)
+            * smoothstep(0.75, 0.96, abs(geom_n.y));
+        wave_crest_h += clamp(swell.height, -0.12, 0.12) * 0.78 * swell_mask;
         let shallow_n = smoothstep(0.0, 0.10, vert_depth);
         if shallow_n > 0.001 && is_front {
             let ec = 0.09;
@@ -685,10 +766,8 @@ fn fragment(
             if flow_speed > 0.18 && bank_shear_mask > 0.01 {
                 let f_dir = flow / max(flow_speed, 1e-3);
                 let f_perp = vec2<f32>(-f_dir.y, f_dir.x);
-                let along = dot(world.xz, f_dir);
-                let across = dot(world.xz, f_perp);
-                let eddy = sin(along * 4.8 - t * (3.0 + flow_eff_speed * 2.2) + sin(across * 3.1) * 1.4)
-                    * (value_noise(world.xz * 4.2 - flow_eff * (t * 0.45)) - 0.5);
+                let eddy = river_wave(world.xz, f_dir, -t * 3.0)
+                    * (value_noise(world.xz * 4.2) - 0.5);
                 shear_grad = (f_perp * 0.75 + f_dir * 0.35) * (eddy * 0.52 * min(flow_speed, 2.5) * bank_shear_mask);
             }
             var obs_eddy_grad = vec2<f32>(0.0);
@@ -709,7 +788,7 @@ fn fragment(
             let swash_mask = smoothstep(0.006, 0.04, vert_depth) * (1.0 - smoothstep(0.22, 0.60, vert_depth));
             let in_dir = select(
                 normalize(vec2<f32>(0.6, 0.8)),
-                normalize(dom_info.yz),
+                dom_info.yz / max(dom_slope, 1e-3),
                 dom_slope > 1e-3,
             );
             let swash_phase = dot(world.xz, in_dir) * 7.5 + t * 2.4;
@@ -717,7 +796,10 @@ fn fragment(
 
             let rain_grad = rain_ripple_ring_slope(world.xz, t, rain);
             let inter_slope = inter_grad * (1.70 / (1.0 + length(inter_grad) * 0.45));
-            let grad = (cap_grad * cap_depth_gain + inter_slope + rain_grad * 1.30 + shear_grad + obs_eddy_grad + swash_grad) * damp * shallow_n;
+            let swell_slope = swell.slope * (0.78 * swell_mask)
+                * select(0.0, 1.0, abs(swell.height) < 0.12);
+            let detail_slope = cap_grad * cap_depth_gain + inter_slope + rain_grad * 1.30 + shear_grad + obs_eddy_grad + swash_grad;
+            let grad = swell_slope + detail_slope * damp * shallow_n;
             let wave_n = normalize(vec3<f32>(-grad.x, 1.0, -grad.y));
             // Preserve longitudinal slope of geom_n on tilted mountain streams while layering ripples.
             surf_normal = normalize(mix(geom_n, normalize(geom_n + (wave_n - vec3<f32>(0.0, 1.0, 0.0))), 0.92));
@@ -759,14 +841,17 @@ fn fragment(
     let foam_feather = select(mask, smoothstep(0.0, 0.025, vert_depth) * mask, !is_waterfall);
 
     let ext = EXTINCTION * (0.36 + 0.82 * murk) * mix(0.74, 1.18, deep_t);
-    let beer_t = exp(-ray_thickness * ext);
+    // A curtain is seen against bright sky, snow or the dark rock behind it.
+    // Its transmission follows the authored river tint along its own thickness.
+    let sheet_ext = vec3<f32>(0.48) + (vec3<f32>(1.0) - clamp(body, vec3<f32>(0.0), vec3<f32>(1.0))) * vec3<f32>(1.75, 1.15, 0.90);
+    let beer_t = exp(-ray_thickness * mix(ext, sheet_ext, flight_blend));
     let absorb_t = mix(vec3<f32>(1.0), beer_t, shore_feather);
 
     // Shallow sunlit underwater caustics projected onto the real submerged bed/boots.
     var caustic = vec3<f32>(0.0);
     let sun_lit_vis = clamp(glint_dir.y * 2.2, 0.0, 1.0) * day_factor * (1.0 - 0.72 * rain);
     if !is_waterfall && sun_lit_vis > 0.01 && vert_depth > 0.01 && vert_depth < 6.0 {
-        let refract_uv = bed_world.xz - glint_dir.xz * (vert_depth * 0.42) - flow_eff * (t * 0.25);
+        let refract_uv = bed_world.xz - glint_dir.xz * (vert_depth * 0.42);
         let c_r = caustic_sample(refract_uv + vec2<f32>(0.018, 0.0), t);
         let c_g = caustic_sample(refract_uv, t);
         let c_b = caustic_sample(refract_uv - vec2<f32>(0.018, 0.0), t);
@@ -776,19 +861,25 @@ fn fragment(
     }
 
     // Organic multi-scale cellular lace & froth droplets: clear water gaps between crisp foam filaments.
-    let ridge_noise = abs(fbm(world.xz * 3.0 - flow_eff * (t * 0.42), vec2<f32>(t * 0.14, -t * 0.10)));
-    let web_hi = pow(clamp(1.0 - ridge_noise * 2.5, 0.0, 1.0), 1.6);
-    let bubble_coarse = value_noise(world.xz * 6.2 - flow_eff * (t * 0.52) + vec2<f32>(t * 0.18, -t * 0.14));
-    let bubble_fine = value_noise(world.xz * 14.5 - flow_eff * (t * 0.75) + vec2<f32>(-t * 0.25, t * 0.21));
-    let foam_lace = clamp(web_hi * smoothstep(0.24, 0.72, bubble_coarse) + smoothstep(0.62, 0.92, bubble_fine) * 0.58, 0.0, 1.0);
+    // Reset flow offsets under a crossfade. A time × velocity offset stretches
+    // the foam indefinitely between the slow banks and the faster channel.
+    let age = fract(t * 0.5);
+    var foam_lace = foam_lace_at(world.xz - flow_eff * age, t);
+    if flow_eff_speed > 0.0 {
+        let other = foam_lace_at(world.xz - flow_eff * fract(age + 0.5), t);
+        foam_lace = mix(foam_lace, other, abs(2.0 * age - 1.0));
+    }
+    let bubble_fine = value_noise(world.xz * 14.5 + vec2<f32>(-t * 0.25, t * 0.21));
 
     // Living shoreline contact foam: organic noise-modulated froth collar right where
     // water meets sand, banks, rocks, islands, or bridge piers (uses real DEPTH_PREPASS vert_depth).
-    let shore_break = value_noise(world.xz * 1.15 - flow_eff * (t * 0.16) + vec2<f32>(t * 0.05, -t * 0.04));
+    let shore_break = value_noise(world.xz * 1.15 + vec2<f32>(t * 0.05, -t * 0.04));
     let shore_band_m = mix(0.14, 0.38, shore_break) * (1.0 + 0.35 * slope_t);
     let contact_edge = smoothstep(0.004, 0.032, vert_depth) * (1.0 - smoothstep(0.035, shore_band_m, vert_depth));
     let shore_agitation = 0.55 + 0.45 * smoothstep(0.0, 0.10, abs(wave_crest_h) + flow_speed * 0.22 + active_wind().z * 0.06);
-    let contact_foam = contact_edge * (0.48 + 0.52 * foam_lace) * shore_agitation;
+    let bank_froth = select(0.48 + 0.52 * foam_lace,
+        (0.14 + 0.86 * foam_lace) * (0.45 + 0.55 * shore_break), has_hydro);
+    let contact_foam = contact_edge * bank_froth * shore_agitation;
 
     // Bank-scraping river edge froth along both margins.
     let bank_shear_foam = smoothstep(0.20, 1.55, flow_speed)
@@ -820,12 +911,12 @@ fn fragment(
     // Shallow, fast water folds into short standing riffles over the stream bed.
     let detail_vis = (1.0 - smoothstep(32.0, 96.0, cam_dist)) * select(0.0, 1.0, is_front && !is_waterfall);
     let froude = flow_eff_speed * inverseSqrt(9.81 * max(vert_depth, 0.08));
-    let riffle_zone = detail_vis * smoothstep(0.24, 0.76, froude) * smoothstep(0.08, 0.36, vert_depth);
+    let shoal = smoothstep(0.08, 0.36, baked_depth) * (1.0 - smoothstep(0.65, 1.6, baked_depth));
+    let riffle_zone = detail_vis * smoothstep(0.24, 0.76, froude) * shoal;
     var riffle = 0.0;
     if riffle_zone > 0.001 {
         let dir = flow_eff / max(flow_eff_speed, 0.001);
-        let phase = dot(world.xz, dir) * 4.2 + 4.8 * value_noise(world.xz * 0.68);
-        let crest = smoothstep(0.54, 0.94, cos(phase + 0.35 * sin(t * 1.6)));
+        let crest = smoothstep(0.54, 0.94, river_wave(world.xz, dir, 0.35 * sin(t * 1.6)));
         riffle = riffle_zone * crest * (0.24 + 0.72 * foam_lace);
     }
 
@@ -844,22 +935,18 @@ fn fragment(
 
     // Whitewater streaks on fast streams & steep mountain cascades (slope-hugging reaches).
     var rapid_foam = 0.0;
-    // Supercritical sections (Froude ≳ 1) break into whitewater even on gentle slopes.
-    let rapid_drive = clamp(
-        smoothstep(1.35, 3.2, flow_eff_speed) * 0.65 + slope_t * 0.95
-            + select(0.0, smoothstep(0.75, 1.5, sec_froude) * 0.55, has_hydro),
-        0.0,
-        1.0,
+    // A wide, deep channel may carry a fast current without breaking. Aerate
+    // the surface in near-critical flow or on a steep, moving reach.
+    let rapid_drive = max(
+        smoothstep(0.78, 1.45, select(froude, sec_froude, has_hydro)),
+        slope_t * smoothstep(0.9, 2.6, flow_eff_speed),
     );
     if rapid_drive > 0.01 && !is_waterfall {
         let f_dir = select(vec2<f32>(1.0, 0.0), flow_eff / max(flow_eff_speed, 1e-3), flow_eff_speed > 0.05);
-        let f_perp = vec2<f32>(-f_dir.y, f_dir.x);
-        let along = dot(world.xz, f_dir);
-        let across = dot(world.xz, f_perp);
-        let streak_a = fbm(vec2<f32>(across * 2.4, along * 0.55 - t * (1.8 + flow_eff_speed * 0.95)), vec2<f32>(0.0, -t * 0.45));
-        let streak_b = value_noise(vec2<f32>(across * 5.2, along * 1.2 - t * (2.6 + flow_eff_speed * 1.2)));
-        let whitewater = clamp(smoothstep(-0.12, 0.32, streak_a) * 0.72 + smoothstep(0.52, 0.90, streak_b) * 0.45, 0.0, 1.0);
-        rapid_foam = rapid_drive * whitewater * (0.48 + 0.52 * foam_lace);
+        let p = world.xz * 0.85 + vec2<f32>(t * 0.07, -t * 0.09);
+        let froth_noise = 0.5 * value_noise(p)
+            + 0.25 * (value_noise(p - f_dir * 0.8) + value_noise(p + f_dir * 0.8));
+        rapid_foam = rapid_drive * smoothstep(0.42, 0.78, froth_noise) * (0.20 + 0.80 * foam_lace);
     }
 
     // Backwater eddies: foam drifts in slow swirling lines along the bank
@@ -870,17 +957,19 @@ fn fragment(
             sin(dot(world.xz, vec2<f32>(0.9, 0.4)) + t * 0.55),
             cos(dot(world.xz, vec2<f32>(-0.3, 1.1)) - t * 0.47),
         );
-        let drift = world.xz * 1.6 + swirl * (0.9 * eddy_k) - flow_eff * (t * 0.35);
+        let drift = world.xz * 1.6 + swirl * (0.9 * eddy_k);
         let lines = smoothstep(0.56, 0.86, value_noise(drift)) * smoothstep(0.35, 0.75, value_noise(drift * 0.45 + vec2<f32>(t * 0.03)));
         eddy_foam = eddy_k * lines * (0.40 + 0.60 * foam_lace) * smoothstep(0.02, 0.10, vert_depth);
     }
 
-    let fall_streaks = select(0.0, 0.52 + 0.44 * fbm(vec2<f32>(world.x * 2.2 + world.z * 2.2, world.y * 0.9 + t * 5.2), vec2<f32>(0.0, t * 2.0)), is_waterfall);
-    let foam = clamp(
-        (contact_foam * 0.88 + lap * 0.72 + bank_shear_foam * 0.72 + obs_collide_foam * 0.75 + crest_whitecap + splash_foam * 0.85 + rapid_foam * 0.86 + fall_streaks + riffle + eddy_foam * 0.70) * mask,
-        0.0,
-        0.92,
-    );
+    // Aerated water spreads over the receiving pool around the impact. Reuse
+    // the solver's plunge footprint so the boil follows the actual river bed.
+    let pool_foam = select(smoothstep(0.12, 0.94, dom_all.plunge)
+        * (0.34 + 0.48 * foam_lace), 0.0, is_waterfall);
+    let surface_foam = contact_foam * 0.88 + lap * 0.72 + bank_shear_foam * 0.72 + obs_collide_foam * 0.75 + crest_whitecap + splash_foam * 0.85 + rapid_foam * 0.86 + pool_foam + riffle + eddy_foam * 0.70;
+    // The footprint of the pool lies under the falling sheet. Sampling it on
+    // the vertical face would paint horizontal shore and wake foam up the cliff.
+    let foam = clamp(mix(surface_foam, fall_streaks, flight_blend) * mask, 0.0, 0.92);
 
     // Pass 1 transmission multiplier (`AlphaMode::Multiply`, pass_mode < 0.5).
     // Transmits sunlit refracted bed in the shallows, absorbs toward deep water,
@@ -931,7 +1020,9 @@ fn fragment(
     let foam_albedo = vec3<f32>(0.78, 0.84, 0.88);
     let foam_rgb = foam_albedo * (foam * foam_feather);
 
-    pbr_input.material.base_color = vec4<f32>(scatter_rgb + foam_rgb, 1.0);
+    let sheet_scatter = mix(base_body, vec3<f32>(0.025, 0.14, 0.16), 0.42)
+        * ((0.16 + 0.48 * absorb_loss) * (1.0 - foam) * mask);
+    pbr_input.material.base_color = vec4<f32>(mix(scatter_rgb, sheet_scatter, flight_blend) + foam_rgb, 1.0);
     // Physical water IOR 1.333 => F0 = 0.02 => Bevy reflectance = sqrt(0.02 / 0.16) ~ 0.354.
     // Gives true PBR sky-IBL Fresnel reflections and crisp directional sun highlights.
     pbr_input.material.reflectance = vec3<f32>(mix(0.36, 0.14, foam) * shore_feather);
@@ -940,9 +1031,12 @@ fn fragment(
         + slope_t * 0.14
         + bank_shear_foam * 0.16
         + obs_collide_foam * 0.20;
+    // Filter sharp sun glints when small ripples change normal within a pixel.
+    let ripple_roughness = min(length(fwidth(surf_normal)) * 0.65, 0.32);
+    let water_roughness = max(0.14 + wind_rough * 0.40, ripple_roughness);
     pbr_input.material.perceptual_roughness = clamp(
-        mix(0.038 + wind_rough * 0.40, 0.78, foam),
-        0.028,
+        mix(water_roughness, 0.78, foam),
+        0.14,
         0.95,
     );
 
@@ -958,7 +1052,7 @@ fn fragment(
 
     let refl = reflect(-glint_dir, surf_normal);
     let sparkle_lobe = pow(max(dot(refl, pbr_input.V), 0.0), 220.0);
-    let wdir = normalize(active_wind().xy + vec2<f32>(1e-4, 0.0));
+    let wdir = wind_direction(active_wind().xy);
     let sparkle = pow(value_noise(world.xz * 8.5 + wdir * (t * 1.9)), 3.0);
     let view_refl = reflect(-pbr_input.V, normalize(mix(n_fres, surf_normal, 0.72)));
     let env_zenith = max(water_params.sky_zenith_rain.rgb, vec3<f32>(0.04, 0.10, 0.22));
@@ -974,7 +1068,15 @@ fn fragment(
         0.0,
     );
 
-    let lit = vec4<f32>(apply_pbr_lighting(pbr_input).rgb, 1.0);
+    // A reflected sun disc may be much brighter than the scene underneath.
+    // Roll off the strongest reflections before adding them to the transmitted
+    // light, keeping the coloured glints and the foam's brighter highlights.
+    let radiance = apply_pbr_lighting(pbr_input).rgb;
+    let peak = max(radiance.x, max(radiance.y, radiance.z));
+    let excess = max(peak - 0.65, 0.0);
+    let knee = mix(0.65, 1.40, foam);
+    let highlight = 0.65 + excess / (1.0 + excess / knee);
+    let lit = vec4<f32>(radiance * min(1.0, highlight / max(peak, 1e-4)), 1.0);
 
     var fog_zero = vec3<f32>(0.0);
     @if(DISTANCE_FOG)

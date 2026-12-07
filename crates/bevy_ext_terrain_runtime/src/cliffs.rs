@@ -1093,6 +1093,36 @@ pub fn sharpen_terrain(
 #[reflect(Component)]
 pub struct CliffBaked;
 
+/// Handle partilhado (`Arc`) para a [`CliffMask`] ativa do terreno.
+///
+/// Publicado no bootstrap ao lado do recurso `CliffMask` para que as tarefas
+/// assíncronas de meshing no `AsyncComputeTaskPool` assem os canais `R`/`A`
+/// diretamente em [`bevy_voxel_terrain::ChunkMeshData`] sem clonar a máscara
+/// nem mutar `Assets<Mesh>` na thread principal.
+#[derive(bevy::prelude::Resource, Debug, Clone)]
+pub struct SharedCliffMask(pub std::sync::Arc<CliffMask>);
+
+/// Assa a máscara regional diretamente nos buffers CPU de uma caixa voxel
+/// (`ChunkMeshData`), antes de criar o `Mesh` e subir à GPU.
+///
+/// Escreve R = wall space ([`CliffMask::wall_at`]) e A = fator de região
+/// ([`CliffMask::factor`]). Elimina o duplo upload de GPU e o flash de 1 frame
+/// sem dados de parede nas falésias.
+pub fn bake_cliff_colors_on_data(
+    mask: &CliffMask,
+    origin: Vec2,
+    data: &mut bevy_voxel_terrain::ChunkMeshData,
+) -> usize {
+    let mut baked = 0;
+    for (vertex, pos) in data.colors.iter_mut().zip(data.positions.iter()) {
+        let p = Vec2::new(origin.x + pos[0], origin.y + pos[2]);
+        vertex[0] = mask.wall_at(p);
+        vertex[3] = mask.factor(p);
+        baked += 1;
+    }
+    baked
+}
+
 /// Assa a máscara regional nas vertex colors de UM mesh de caixa voxel:
 /// R = wall space ([`CliffMask::wall_at`], 0 = brow → 1 = pé, 0.5 neutro) e
 /// A = fator de região ([`CliffMask::factor`], borda suave da camada

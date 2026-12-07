@@ -26,7 +26,7 @@ use super::plateau::{PlateauSpec, carve_plateau};
 use super::roads::{RoadGuards, RoadNetworkSpec, RoadPath, RoadProfile, RoadSpec, carve_road};
 use super::spec::TerrainPadSpec;
 use super::water::{
-    LakeSpec, RiverSpec, WaterBody, carve_lake, carve_river_with_falls, fill_river_section,
+    LakeSpec, RiverSpec, WaterBody, carve_lake, carve_river_with_falls, fill_river_section_with_bed,
     river_cliff_crossings,
 };
 
@@ -131,6 +131,15 @@ pub struct FeatureResult {
 
 /// Applies all features in the canonical order and returns the registries.
 pub fn apply_features(grid: &mut BrushGrid, features: &TerrainFeatures) -> FeatureResult {
+    apply_features_with_currents(grid, features, None, None)
+}
+
+pub(crate) fn apply_features_with_currents(
+    grid: &mut BrushGrid,
+    features: &TerrainFeatures,
+    bed: Option<&BrushGrid>,
+    mut archive: Option<&mut crate::river_current::RiverCurrents>,
+) -> FeatureResult {
     let mut result = FeatureResult::default();
 
     // 0. Plateaus — RAISE the mesa volume first, so a pad authored on top
@@ -361,7 +370,14 @@ pub fn apply_features(grid: &mut BrushGrid, features: &TerrainFeatures) -> Featu
             .filter(|o| o.stations != body.stations || o.kind != body.kind)
             .cloned()
             .collect();
-        fill_river_section(grid, &features.rivers[spec_i], body, &others);
+        fill_river_section_with_bed(
+            grid,
+            &features.rivers[spec_i],
+            body,
+            &others,
+            bed.unwrap_or(grid),
+            archive.as_deref_mut(),
+        );
     }
 
     result

@@ -1120,7 +1120,25 @@ pub fn bootstrap(world: &mut World) {
     // 2. Features (pads → water → roads). Cliffs no longer carve. Num mundo estático a
     // grelha já vem carvada: o carve corre numa CÓPIA só para resolver água/estradas/pads.
     let mut result = if static_world {
-        apply_features(&mut grid.clone(), &pending.features)
+        let path = heightmap_file
+            .as_deref()
+            .map(|p| p.with_extension("river-flow"));
+        let export = std::env::var("VAEL_BAKE_RIVER_CURRENT").as_deref() == Ok("1");
+        let mut archive = path
+            .as_ref()
+            .map(|p| crate::river_current::RiverCurrents::open(p, export));
+        let result = crate::features::apply_features_with_currents(
+            &mut grid.clone(),
+            &pending.features,
+            Some(&grid),
+            archive.as_mut(),
+        );
+        if let (Some(a), Some(p)) = (archive, path)
+            && let Err(e) = a.finish(&p)
+        {
+            bevy::log::warn!("river current bake {}: {e}", p.display());
+        }
+        result
     } else {
         apply_features(&mut grid, &pending.features)
     };
@@ -1362,13 +1380,24 @@ pub fn bootstrap(world: &mut World) {
     };
 
     lap.mark("splat");
-    // Chunk LODs are picked against the camera the world spawned, so a large
-    // world does not materialise at full detail (see `spawn_chunks`).
+    // A câmara de janela permite escalonar o primeiro mesh. Uma câmara de
+    // bake offscreen não é uma âncora de streaming.
     let camera_xz = world
-        .query_filtered::<&Transform, With<Camera3d>>()
+        .query_filtered::<
+            (
+                &Transform,
+                Option<&Camera>,
+                Option<&bevy::camera::RenderTarget>,
+                Has<crate::host::EditorCamera>,
+            ),
+            With<Camera3d>,
+        >()
         .iter(world)
-        .next()
-        .map(|t| Vec2::new(t.translation.x, t.translation.z));
+        .filter(|(_, cam, target, editor)| {
+            *editor || bevy_ext_core::camera::is_window_camera(*cam, *target)
+        })
+        .max_by_key(|(_, _, _, editor)| *editor)
+        .map(|(t, ..)| Vec2::new(t.translation.x, t.translation.z));
 
     let root = world
         .spawn((
@@ -1569,22 +1598,28 @@ pub fn bootstrap(world: &mut World) {
         // terreno inteiro desaparecia em vez de cair no tint.
         true,
     );
-    let stats = super::voxel::spawn_voxel_columns(
-        world,
-        &mut meshes,
-        root,
-        &spec,
-        &grid,
-        &voxel,
-        camera_xz,
-        voxel_standard.clone(),
-        layer_map.as_ref(),
-    );
+    if camera_xz.is_some()
+        && let Some(mut stream) = world.get_resource_mut::<super::plugin::ChunkLodState>()
+    {
+        stream.begin_streaming(root);
+    } else {
+        let stats = super::voxel::spawn_voxel_columns(
+            world,
+            &mut meshes,
+            root,
+            &spec,
+            &grid,
+            &voxel,
+            camera_xz,
+            voxel_standard.clone(),
+            layer_map.as_ref(),
+        );
+        info!(
+            "terrain: {} colunas voxel ({} caixas) — 100% volumétrico",
+            stats.chunks, stats.meshed
+        );
+    }
     lap.mark("voxel_columns");
-    info!(
-        "terrain: {} colunas voxel ({} caixas) — 100% volumétrico",
-        stats.chunks, stats.meshed
-    );
     spawn_water(
         world,
         &mut meshes,
@@ -1618,6 +1653,7 @@ pub fn bootstrap(world: &mut World) {
     world.insert_resource(water_materials);
     world.insert_resource(chunk_materials);
     world.insert_resource(images);
+    world.insert_resource(crate::cliffs::SharedCliffMask(Arc::new(cliff_mask.clone())));
     world.insert_resource(cliff_mask);
     world.insert_resource(TerrainChunkMaterials {
         layer: layer_map,
@@ -1697,6 +1733,8 @@ fn terrain_standard_material(
         base_color: Color::WHITE,
         metallic: 0.0,
         perceptual_roughness: 0.95,
+        // Contrato `openspec/specs/render/spec.md`: fallback sólido é Opaque por omissão.
+        alpha_mode: bevy::material::AlphaMode::Opaque,
         double_sided,
         ..StandardMaterial::default()
     };

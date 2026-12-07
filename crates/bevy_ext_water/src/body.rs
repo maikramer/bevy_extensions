@@ -650,9 +650,15 @@ impl WaterBody {
         };
         let bank_u = (dist / hw.max(0.1)).clamp(0.0, 1.0);
         let analytic_depth = (channel_depth * (1.0 - 0.65 * bank_u * bank_u)).max(0.05);
-        let depth = bed_y
-            .map(|by| (surf_y - by).max(analytic_depth * 0.35).clamp(0.02, 40.0))
-            .unwrap_or(analytic_depth);
+        let baked = self.section.sample_current(hit.segment, hit.t, lateral);
+        let depth = match (bed_y, baked) {
+            (Some(bed), Some(_)) if bed >= surf_y => return None,
+            (Some(bed), Some(_)) => (surf_y - bed).min(40.0),
+            (None, Some(v)) => v.x,
+            (bed, None) => bed.map_or(analytic_depth, |y| {
+                (surf_y - y).max(analytic_depth * 0.35).clamp(0.02, 40.0)
+            }),
+        };
 
         let n = self.stations.len();
         let seg_a = hit.segment.min(n.saturating_sub(2));
@@ -665,16 +671,14 @@ impl WaterBody {
         } else {
             0.0
         };
-        let flow = match self.hydro_lerp(&hit) {
-            // Secção molhada: a MESMA corrente que a malha desenha
-            // (`hydro::section_flow` — Manning + continuidade + perfil por
-            // faixa vertical + remanso).
-            Some(h) => section_flow(dir, &h, lateral, hw, depth).flow,
-            None => {
-                let speed = (1.15_f32 + slope * 14.0).clamp(0.9, 3.8);
-                let profile = 0.45 + 0.55 * (1.0 - bank_u * bank_u);
-                dir * (speed * profile)
-            }
+        let flow = if let Some(v) = baked {
+            Vec2::new(v.y, v.z)
+        } else if let Some(h) = self.hydro_lerp(&hit) {
+            section_flow(dir, &h, lateral, hw, depth).flow
+        } else {
+            let speed = (1.15_f32 + slope * 14.0).clamp(0.9, 3.8);
+            let profile = 0.45 + 0.55 * (1.0 - bank_u * bank_u);
+            dir * (speed * profile)
         };
 
         let mut plunge = 0.0_f32;
@@ -688,9 +692,19 @@ impl WaterBody {
                         let pr = (self.half_width_at(c.base) * 1.45).max(2.5);
                         let pd_sq = p.distance_squared(base_pos);
                         if pd_sq < pr * pr {
-                            let pd = pd_sq.sqrt();
+                            // The impact boils at the foot and the current
+                            // stretches the aerated pool downstream. Keep the
+                            // footprint inside the radius used by the index.
+                            let downstream = (self.stations[(c.base + 1).min(n - 1)]
+                                - self.stations[c.base.saturating_sub(1)]).normalize_or(dir);
+                            let delta = (p - base_pos) / pr;
+                            let along = delta.dot(downstream);
+                            let across = delta.dot(downstream.perp());
+                            let axial = if along < 0. { along * 2.4 } else { along };
+                            let reach = (axial * axial + 2. * across * across).sqrt();
+                            let impact = (1. - reach).max(0.);
                             let fall_scale = (c.drop / 4.0).clamp(0.35, 1.0);
-                            plunge = plunge.max((1.0 - pd / pr) * fall_scale);
+                            plunge = plunge.max(impact * fall_scale);
                         }
                     }
                 }
@@ -1420,6 +1434,20 @@ mod tests {
             }],
             section: Default::default(),
         }
+    }
+
+    #[test]
+    fn plunge_is_strongest_at_impact_and_extends_downstream() {
+        let river = sample_winding_river();
+        let base = river.cascades[0].base;
+        let center = river.stations[base];
+        let axis = (river.stations[base + 1] - river.stations[base - 1]).normalize();
+        let radius = river.half_width_at(base) * 1.45;
+        let sample = |offset| river.sample_domain(center + offset, None, 1.).unwrap().plunge;
+        let downstream = sample(axis * (radius * 0.5));
+        assert!(sample(Vec2::ZERO) > downstream);
+        assert!(downstream > sample(axis.perp() * (radius * 0.5)));
+        assert_eq!(sample(-axis * (radius * 0.5)), 0.);
     }
 
     fn sample_lake() -> WaterBody {

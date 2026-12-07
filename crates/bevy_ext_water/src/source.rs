@@ -22,6 +22,9 @@ pub trait WaterSource: Resource {
     /// Cota do leito em `(x, z)`; `None` fora do heightfield/terreno.
     fn bed_y(&self, x: f32, z: f32) -> Option<f32>;
 
+    /// Maximum radius of interactive water, in world metres.
+    fn detail_radius(&self) -> f32 { f32::MAX }
+
     /// Identidade da lista de corpos — o solver rasters só quando muda.
     /// O default hasha comprimento + âncoras; um host com mundo estável pode
     /// devolver uma constante.
