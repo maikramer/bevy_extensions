@@ -1,0 +1,42 @@
+[package]
+name = "bevy_ext_building"
+version.workspace = true
+edition.workspace = true
+description = "Sistema de edifícios vivos para Bevy: trepadeiras que crescem com o tempo, degradação para ruínas, telhados arrancados, peças destacáveis com física (janelas, portas, tijolos, vigas), neve e preparação para fogo"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["bevy", "building", "vines", "ruins", "destruction", "gamedev"]
+categories = ["game-development", "rendering"]
+
+[features]
+default = ["physics"]
+# Corpos dinâmicos Avian para peças destacáveis (tijolos, telhas, vigas, janelas, portas).
+physics = ["dep:avian3d"]
+
+[dependencies]
+bevy = { workspace = true, features = [
+    "std",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_mesh",
+    "bevy_color",
+    "bevy_image",
+    "bevy_scene",
+] }
+bevy_ext_scene.workspace = true
+bevy_ext_fence.workspace = true
+bevy_ext_gltf = { workspace = true, default-features = false, features = ["textures"] }
+serde = { workspace = true }
+avian3d = { version = "0.8", default-features = false, features = [
+    "3d",
+    "parry-f32",
+], optional = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

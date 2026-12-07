@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 
 use bevy::image::ImageLoaderSettings;
+use bevy::pbr::ParallaxMappingMethod;
 use bevy::prelude::*;
 use bevy_ext_gltf::textures::{WorldTiledTextures, load_tiled_image};
 
@@ -63,8 +64,8 @@ impl FenceMaterials {
             Some(tiled) => load_tiled_image(server, tiled.as_mut(), &url("albedo")),
             None => server.load::<Image>(url("albedo")),
         };
-        let mut data = Vec::with_capacity(2);
-        for map in ["normal", "orm"] {
+        let mut data = Vec::with_capacity(3);
+        for map in ["normal", "orm", "depth"] {
             let handle = server
                 .load_builder()
                 .with_settings(|settings: &mut ImageLoaderSettings| settings.is_srgb = false)
@@ -74,7 +75,7 @@ impl FenceMaterials {
             }
             data.push(handle);
         }
-        let [normal, orm] = <[Handle<Image>; 2]>::try_from(data).expect("dois mapas de dados");
+        let [normal, orm, depth] = <[Handle<Image>; 3]>::try_from(data).expect("três mapas de dados");
 
         let handle = materials.add(StandardMaterial {
             base_color_texture: Some(albedo),
@@ -82,6 +83,12 @@ impl FenceMaterials {
             // glTF ORM: R = oclusão, G = roughness, B = metálico (zero na madeira).
             occlusion_texture: Some(orm.clone()),
             metallic_roughness_texture: Some(orm),
+            // Parallax relief sobre o depth_map (0 = topo, 1 = sulco fundo) dá relevo
+            // real aos sulcos talhados da madeira sem geometria extra.
+            depth_map: Some(depth),
+            parallax_depth_scale: 0.024,
+            parallax_mapping_method: ParallaxMappingMethod::Relief { max_steps: 4 },
+            max_parallax_layer_count: 16.0,
             metallic: 1.0,
             perceptual_roughness: 1.0,
             ..Default::default()
@@ -90,13 +97,13 @@ impl FenceMaterials {
         handle
     }
 
-    /// Ferro batido: liso, mate e escuro.
+    /// Ferro batido: liso, mate e escuro (Ofício Talhado — sem brilho plástico).
     pub fn iron(&mut self, color: Color, materials: &mut Assets<StandardMaterial>) -> Handle<StandardMaterial> {
         self.iron.get_or_insert_with(|| {
             materials.add(StandardMaterial {
                 base_color: color,
-                metallic: 0.55,
-                perceptual_roughness: 0.62,
+                metallic: 0.45,
+                perceptual_roughness: 0.58,
                 ..Default::default()
             })
         }).clone()

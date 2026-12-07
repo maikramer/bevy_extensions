@@ -83,6 +83,17 @@ pub enum Role {
     Stake,
     Slat,
     Hardware,
+    /// Colarinhos, remates de topo e cavilhas de encaixe (Ofício Talhado).
+    Trim,
+    // As pontes (`bevy_ext_footbridge`) compõem-se com as mesmas peças.
+    /// Tábua transversal de um tabuleiro.
+    Deck,
+    /// Longarina que corre sob o tabuleiro.
+    Stringer,
+    /// Travessão de bordo de um tabuleiro.
+    Kerb,
+    /// Estaca enterrada que sustenta o tabuleiro.
+    Pile,
 }
 
 /// De onde vem o material de uma peça.
@@ -135,8 +146,16 @@ pub struct Beam {
     pub timber: Timber,
     /// Escala do anel de chegada (largura, profundidade): `(0, 1)` é uma ponta.
     pub end_scale: Vec2,
+    /// Comprimento da zona chanfrada/pontiaguda no topo antes de `to` (0 = afunila a peça toda).
+    pub tip_len: f32,
     /// Comprimento do topo em pirâmide para além de `to`.
     pub apex: f32,
+    /// Subdivisões ao longo do fuste (2–4 para desbaste a enxó; 1 para peça lisa).
+    pub segments: u8,
+    /// Irregularidade de enxó nos anéis intermédios (fracção da secção e arqueamento).
+    pub hew: f32,
+    /// Oclusão de contacto nas duas pontas (`[from, to]`, 1 = sem sombra).
+    pub end_ao: [f32; 2],
     /// Se cada ponta leva tampa (as pontas encaixadas não precisam).
     pub caps: [bool; 2],
     pub role: Role,
@@ -147,6 +166,8 @@ pub struct Beam {
     pub tint: Vec3,
     /// Cota local do chão por baixo: é dele que conta o desgaste da base.
     pub ground_y: f32,
+    /// Semente da peça para o desbaste determinístico dos anéis intermédios.
+    pub seed: u64,
 }
 
 /// Uma peça curva: corda em catenária, vara tecida.
@@ -415,7 +436,7 @@ struct Pieces<'a> {
 impl Pieces<'_> {
     fn tint(&mut self) -> Vec3 {
         let brightness = 1.0 + self.rng.sym(self.style.tint_spread);
-        let warm = self.rng.sym(0.012);
+        let warm = self.rng.sym(0.022);
         Vec3::new(brightness * (1.0 + warm), brightness, brightness * (1.0 - warm))
     }
 
@@ -429,6 +450,7 @@ impl Pieces<'_> {
         }
         beam.tint = self.tint();
         beam.uv_offset = self.uv();
+        beam.seed = self.rng.next_u64();
         self.layout.beams.push(beam);
     }
 
@@ -449,13 +471,18 @@ impl Pieces<'_> {
             across,
             timber,
             end_scale: Vec2::ONE,
+            tip_len: 0.0,
             apex: 0.0,
+            segments: 1,
+            hew: 0.0,
+            end_ao: [1.0, 1.0],
             caps: [true; 2],
             role,
             slot,
             uv_offset: Vec2::ZERO,
             tint: Vec3::ONE,
             ground_y,
+            seed: 0,
         });
     }
 
@@ -484,37 +511,114 @@ impl Pieces<'_> {
     }
 
     /// Os postes em si: do enterrado ao topo, já com o reforço e a secção de
-    /// cada um. O topo leva um bisel pequeno (nas paliçadas, a ponta do tronco).
+    /// cada um. O topo leva um chapéu chanfrado (nas paliçadas, a ponta do
+    /// tronco); postes fortes (cantos, pontas, portões) recebem colarinho
+    /// talhado no estilo dos pórticos e quadros do Vale.
     fn posts(&mut self) {
         let posts = self.layout.posts.clone();
         let tilt = self.style.post_tilt_deg.to_radians().tan();
+        let palisade = self.style.kind == FenceKind::Palisade;
+        let wattle = self.style.kind == FenceKind::Wattle;
+        let gate = self.style.kind == FenceKind::Gate;
+        let rope = self.style.kind == FenceKind::Rope;
         for post in posts {
-            let pointed = self.style.kind == FenceKind::Palisade;
             // A inclinação empurra o topo para um lado ao acaso (até `post_tilt_deg`).
             let lean = Vec2::new(self.rng.sym(1.0), self.rng.sym(1.0)).normalize_or_zero();
             let lean = Vec3::new(lean.x, 0.0, lean.y) * (post.height * tilt * self.rng.unit());
+            let from = post.base - Vec3::Y * self.style.bury;
+            let to = post.base + Vec3::Y * post.height + lean;
+            let tip_len = if palisade {
+                (post.height * 0.16).clamp(0.24, 0.36)
+            } else {
+                0.055
+            };
             self.push_beam(Beam {
-                from: post.base - Vec3::Y * self.style.bury,
-                to: post.base + Vec3::Y * post.height + lean,
+                from,
+                to,
                 across: post.along,
                 timber: Timber {
                     width: post.width,
                     depth: post.depth,
                     ..self.style.post
                 },
-                end_scale: if pointed {
-                    Vec2::new(0.0, 0.9)
+                end_scale: if palisade {
+                    Vec2::splat(0.04)
                 } else {
-                    Vec2::splat(0.86)
+                    Vec2::splat(0.72)
                 },
-                apex: if pointed { 0.0 } else { 0.012 },
+                tip_len,
+                apex: if palisade { 0.02 } else { 0.024 },
+                segments: if wattle { 2 } else { 3 },
+                hew: if wattle { 0.015 } else { 0.032 },
+                end_ao: [0.85, 1.0],
                 caps: [false, false],
                 role: Role::Post,
                 slot: Slot::Primary,
                 uv_offset: Vec2::ZERO,
                 tint: Vec3::ONE,
                 ground_y: post.base.y,
+                seed: 0,
             });
+
+            // Colarinho superior talhado nos postes fortes (cantos, pontas, portões)
+            // e soco de base nos portões e amarrações de corda — silhueta de Ofício Talhado.
+            if post.strong && !palisade && !wattle {
+                let axis = (to - from).normalize_or_zero();
+                let total = (to - from).length();
+                let at_h = |h: f32| from + axis * (self.style.bury + h).clamp(0.0, total);
+                let collar_timber = Timber {
+                    width: post.width * 1.18,
+                    depth: post.depth * 1.18,
+                    chamfer: self.style.post.chamfer.max(0.22),
+                    ..self.style.post
+                };
+                self.push_beam(Beam {
+                    from: at_h(post.height - 0.145),
+                    to: at_h(post.height - 0.08),
+                    across: post.along,
+                    timber: collar_timber,
+                    end_scale: Vec2::splat(0.92),
+                    tip_len: 0.016,
+                    apex: 0.0,
+                    segments: 1,
+                    hew: 0.0,
+                    end_ao: [0.78, 0.88],
+                    caps: [true, true],
+                    role: Role::Trim,
+                    slot: Slot::Primary,
+                    uv_offset: Vec2::ZERO,
+                    tint: Vec3::ONE,
+                    ground_y: post.base.y,
+                    seed: 0,
+                });
+                if gate || rope {
+                    let plinth = Timber {
+                        width: post.width * 1.24,
+                        depth: post.depth * 1.24,
+                        chamfer: self.style.post.chamfer.max(0.22),
+                        ..self.style.post
+                    };
+                    self.push_beam(Beam {
+                        from: at_h(-0.08),
+                        to: at_h(0.14),
+                        across: post.along,
+                        timber: plinth,
+                        end_scale: Vec2::splat(0.92),
+                        tip_len: 0.03,
+                        apex: 0.0,
+                        segments: 1,
+                        hew: 0.0,
+                        end_ao: [0.76, 0.88],
+                        caps: [false, true],
+                        role: Role::Trim,
+                        slot: Slot::Primary,
+                        uv_offset: Vec2::ZERO,
+                        tint: Vec3::ONE,
+                        ground_y: post.base.y,
+                        seed: 0,
+                    });
+                }
+            }
         }
     }
 
@@ -536,9 +640,14 @@ impl Pieces<'_> {
     }
 
     /// Postes dos vãos: as travessas (com as pontas a sair da face), as
-    /// diagonais e o remate. `offset` afasta-as da linha da cerca.
+    /// cavilhas de encaixe, as diagonais e o remate superior (`cap_rail`).
     fn rails(&mut self, fractions: Vec<f32>, offset: f32) {
         let spans = self.layout.spans.clone();
+        let pegged = matches!(
+            self.style.kind,
+            FenceKind::Rail | FenceKind::Crossbuck | FenceKind::Plank | FenceKind::Palisade
+        );
+        let palisade = self.style.kind == FenceKind::Palisade;
         for span in spans {
             let (a, b) = (self.layout.posts[span.a], self.layout.posts[span.b]);
             let flat = Vec3::new(b.base.x - a.base.x, 0.0, b.base.z - a.base.z);
@@ -550,13 +659,120 @@ impl Pieces<'_> {
             let step = self.slope_steps(&a, &b);
             let shift = normal * offset;
             let half = |post: &Post| 0.5 * post.along.dot(direction).abs() * post.width.max(post.depth);
+            let peg_timber = Timber::round(0.032, 6);
             for fraction in fractions.iter().copied() {
                 let (mut ya, mut yb) = self.rail_ends(&a, &b, fraction, step);
                 ya += self.rng.sym(0.015);
                 yb += self.rng.sym(0.015);
                 let from = Vec3::new(a.base.x, ya, a.base.z) - direction * (half(&a) + self.style.tenon) + shift;
                 let to = Vec3::new(b.base.x, yb, b.base.z) + direction * (half(&b) + self.style.tenon) + shift;
-                self.beam(from, to, Vec3::Y, self.style.rail, Role::Rail, Slot::Primary, a.base.y);
+                let ground_y = a.base.y.min(b.base.y);
+                self.push_beam(Beam {
+                    from,
+                    to,
+                    across: Vec3::Y,
+                    timber: self.style.rail,
+                    end_scale: Vec2::ONE,
+                    tip_len: 0.0,
+                    apex: 0.0,
+                    segments: 3,
+                    hew: 0.024,
+                    end_ao: [0.74, 0.74],
+                    caps: [true; 2],
+                    role: Role::Rail,
+                    slot: Slot::Primary,
+                    uv_offset: Vec2::ZERO,
+                    tint: Vec3::ONE,
+                    ground_y,
+                    seed: 0,
+                });
+                // Cavilhas de madeira nos encontros poste-travessa (como nos pórticos do Vale).
+                if pegged {
+                    for (post, y) in [(&a, ya), (&b, yb)] {
+                        let reach = (post.depth * 0.5).max(self.style.rail.depth * 0.5) + 0.022;
+                        let center = Vec3::new(post.base.x, y, post.base.z) + shift;
+                        self.push_beam(Beam {
+                            from: center - normal * reach,
+                            to: center + normal * reach,
+                            across: Vec3::Y,
+                            timber: peg_timber,
+                            end_scale: Vec2::ONE,
+                            tip_len: 0.0,
+                            apex: 0.0,
+                            segments: 1,
+                            hew: 0.0,
+                            end_ao: [0.80, 0.80],
+                            caps: [true; 2],
+                            role: Role::Trim,
+                            slot: Slot::Primary,
+                            uv_offset: Vec2::ZERO,
+                            tint: Vec3::ONE,
+                            ground_y: post.base.y,
+                            seed: 0,
+                        });
+                    }
+                }
+            }
+            // Travessa de soleira na base da paliçada (ancora os troncos, como no modelo palisade).
+            if palisade {
+                let (ya, yb) = self.rail_ends(&a, &b, 0.05, step);
+                let from = Vec3::new(a.base.x, ya, a.base.z) - direction * (half(&a) + 0.04) + shift;
+                let to = Vec3::new(b.base.x, yb, b.base.z) + direction * (half(&b) + 0.04) + shift;
+                let sleeper = Timber::hewn(self.style.rail.width * 1.15, self.style.rail.depth * 1.2, 0.22);
+                self.push_beam(Beam {
+                    from,
+                    to,
+                    across: Vec3::Y,
+                    timber: sleeper,
+                    end_scale: Vec2::ONE,
+                    tip_len: 0.0,
+                    apex: 0.0,
+                    segments: 3,
+                    hew: 0.026,
+                    end_ao: [0.72, 0.72],
+                    caps: [true; 2],
+                    role: Role::Trim,
+                    slot: Slot::Primary,
+                    uv_offset: Vec2::ZERO,
+                    tint: Vec3::ONE,
+                    ground_y: a.base.y.min(b.base.y),
+                    seed: 0,
+                });
+            }
+            // Remate superior do tapume (`cap_rail`).
+            if self.style.cap_rail {
+                let (ya, yb) = self.rail_ends(&a, &b, 0.94, step);
+                let cap_shift = if matches!(self.style.kind, FenceKind::Plank | FenceKind::Picket) {
+                    normal * (self.style.rail.depth + self.style.board.depth) * 0.25
+                } else {
+                    shift
+                };
+                let from = Vec3::new(a.base.x, ya, a.base.z) - direction * (half(&a) + 0.03) + cap_shift;
+                let to = Vec3::new(b.base.x, yb, b.base.z) + direction * (half(&b) + 0.03) + cap_shift;
+                let cap_timber = Timber::hewn(
+                    self.style.rail.depth * 0.85,
+                    (self.style.rail.depth + self.style.board.depth * 2.0).max(0.12),
+                    0.22,
+                );
+                self.push_beam(Beam {
+                    from,
+                    to,
+                    across: Vec3::Y,
+                    timber: cap_timber,
+                    end_scale: Vec2::ONE,
+                    tip_len: 0.0,
+                    apex: 0.0,
+                    segments: 3,
+                    hew: 0.018,
+                    end_ao: [0.78, 0.78],
+                    caps: [true; 2],
+                    role: Role::Trim,
+                    slot: Slot::Primary,
+                    uv_offset: Vec2::ZERO,
+                    tint: Vec3::ONE,
+                    ground_y: a.base.y.min(b.base.y),
+                    seed: 0,
+                });
             }
             if matches!(self.style.kind, FenceKind::Crossbuck) {
                 self.brace(&a, &b, normal, offset);
@@ -566,17 +782,40 @@ impl Pieces<'_> {
 
     fn brace(&mut self, a: &Post, b: &Post, normal: Vec3, offset: f32) {
         let single = self.style.brace == Brace::Single;
-        let (low, high) = (0.1, 0.9);
+        let (low, high) = (0.16, 0.88);
         let (la, lb) = (a.base.y + low * a.height, b.base.y + low * b.height);
         let (ha, hb) = (a.base.y + high * a.height, b.base.y + high * b.height);
         let start = Vec3::new(a.base.x, 0.0, a.base.z);
         let end = Vec3::new(b.base.x, 0.0, b.base.z);
         let shift = normal * offset;
-        let timber = self.style.rail;
+        let timber = Timber {
+            width: self.style.rail.width * 0.88,
+            depth: self.style.rail.depth * 0.88,
+            ..self.style.rail
+        };
+        let ground_y = a.base.y.min(b.base.y);
         let diagonal = |pieces: &mut Self, from: Vec3, to: Vec3| {
             let axis = (to - from).normalize_or_zero();
             let across = normal.cross(axis);
-            pieces.beam(from, to, across, timber, Role::Brace, Slot::Primary, a.base.y);
+            pieces.push_beam(Beam {
+                from,
+                to,
+                across,
+                timber,
+                end_scale: Vec2::ONE,
+                tip_len: 0.0,
+                apex: 0.0,
+                segments: 3,
+                hew: 0.02,
+                end_ao: [0.74, 0.74],
+                caps: [true; 2],
+                role: Role::Brace,
+                slot: Slot::Primary,
+                uv_offset: Vec2::ZERO,
+                tint: Vec3::ONE,
+                ground_y,
+                seed: 0,
+            });
         };
         diagonal(self, start + Vec3::Y * la + shift, end + Vec3::Y * hb + shift);
         if !single {
@@ -588,6 +827,7 @@ impl Pieces<'_> {
     /// caberem pela largura e pelo vão); `nailed` põe-nos à frente das travessas.
     fn boards(&mut self, timber: Timber, top: BoardTop, count: u32, gap: f32) {
         let nailed = matches!(self.style.kind, FenceKind::Plank | FenceKind::Picket);
+        let palisade = self.style.kind == FenceKind::Palisade;
         let spans = self.layout.spans.clone();
         for span in spans {
             let (a, b) = (self.layout.posts[span.a], self.layout.posts[span.b]);
@@ -611,51 +851,80 @@ impl Pieces<'_> {
             } else {
                 Vec3::ZERO
             };
+            let len_min = self.style.board_length.x.min(self.style.board_length.y);
+            let len_max = self.style.board_length.x.max(self.style.board_length.y);
+            let step = self.slope_steps(&a, &b);
             for index in 0..count {
                 let t = (index as f32 + 0.5) / count as f32;
-                let foot = start.lerp(end, t);
+                let foot_xz = start.lerp(end, t);
                 let ground_y = a.base.y.lerp(b.base.y, t);
+                let foot = Vec3::new(foot_xz.x, ground_y, foot_xz.z);
                 let width = (timber.width * self.rng.range(0.92, 1.08)).min(pitch - gap).max(0.02);
+                let length = self.rng.range(len_min, len_max);
+                let bottom_offset = if palisade { -self.style.bury } else { 0.03 };
+                let top_offset = if palisade { length } else { 0.03 + length };
+                let lean = if palisade {
+                    direction * self.rng.sym(0.028) + normal * self.rng.sym(0.018)
+                } else {
+                    direction * self.rng.sym(0.012)
+                };
                 let mut beam = Beam {
-                    from: foot + Vec3::Y * 0.03 + shift,
-                    to: foot + Vec3::Y * (0.03 + self.rng.range(
-                        self.style.board_length.x.min(self.style.board_length.y),
-                        self.style.board_length.x.max(self.style.board_length.y),
-                    )) + shift + direction * self.rng.sym(0.012),
+                    from: foot + Vec3::Y * bottom_offset + shift,
+                    to: foot + Vec3::Y * top_offset + shift + lean,
                     across: direction,
                     timber: Timber { width, ..timber },
                     end_scale: Vec2::ONE,
+                    tip_len: 0.0,
                     apex: 0.0,
-                    caps: [true; 2],
+                    segments: if palisade { 4 } else { 2 },
+                    hew: if palisade { 0.038 } else { 0.018 },
+                    end_ao: [0.84, 1.0],
+                    caps: [!palisade, true],
                     role: Role::Board,
                     slot: Slot::Primary,
                     uv_offset: Vec2::ZERO,
                     tint: Vec3::ONE,
                     ground_y,
+                    seed: 0,
                 };
                 match top {
                     BoardTop::Flat => {}
                     BoardTop::Chamfer => {
-                        beam.end_scale = Vec2::new(0.72, 0.5);
+                        beam.tip_len = 0.035;
+                        beam.end_scale = Vec2::new(0.84, 0.55);
                         beam.apex = 0.012;
+                        beam.caps[1] = false;
                     }
-                    BoardTop::Point => beam.end_scale = Vec2::new(0.0, 0.9),
+                    BoardTop::Point => {
+                        if palisade {
+                            // Ponta de tronco talhada em pirâmide facetada nos últimos 26–38 cm.
+                            beam.tip_len = self.rng.range(0.26, 0.38).min(length * 0.35);
+                            beam.end_scale = Vec2::new(0.0, 0.04);
+                            beam.apex = 0.015;
+                            beam.caps[1] = false;
+                        } else {
+                            // Ponta de estaca nos últimos 13 cm, mantendo o fuste direito.
+                            beam.tip_len = 0.13_f32.min(length * 0.3);
+                            beam.end_scale = Vec2::new(0.0, 0.85);
+                            beam.caps[1] = false;
+                        }
+                    }
                 }
                 // Até onde a tábua apanha uma travessa (para os pregos).
                 let (foot_y, head_y) = (beam.from.y, beam.to.y);
                 self.push_beam(beam);
                 // Pregos: um par em cada travessa que a tábua apanha.
                 if nailed {
-                    let face = foot + shift + normal * (timber.depth * 0.5 + 0.001);
-                    let step = self.slope_steps(&a, &b);
+                    let face_xz = Vec3::new(foot_xz.x, 0.0, foot_xz.z) + shift + normal * (timber.depth * 0.5 + 0.001);
                     for fraction in self.style.rail_fractions() {
-                        let (y, _) = self.rail_ends(&a, &b, fraction, step);
-                        if y > foot_y + 0.1 && y < head_y - 0.05 {
+                        let (ya, yb) = self.rail_ends(&a, &b, fraction, step);
+                        let y = ya.lerp(yb, t);
+                        if y > foot_y + 0.08 && y < head_y - 0.05 {
                             for side in [-0.3, 0.3] {
                                 self.layout.studs.push(Stud {
-                                    at: face + Vec3::Y * y + direction * (width * side),
+                                    at: face_xz + Vec3::Y * y + direction * (width * side),
                                     normal,
-                                    radius: 0.009,
+                                    radius: 0.01,
                                 });
                             }
                         }
@@ -679,20 +948,25 @@ impl Pieces<'_> {
             for index in 0..count {
                 let t = if count == 1 { 0.5 } else { index as f32 / (count - 1) as f32 };
                 let foot = start.lerp(end, t);
-                let height = self.style.height + 0.12 + self.rng.sym(0.02);
+                let height = self.style.height + 0.12 + self.rng.sym(0.025);
                 let mut beam = Beam {
                     from: foot - Vec3::Y * self.style.bury,
-                    to: foot + Vec3::Y * height + direction * self.rng.sym(0.01),
+                    to: foot + Vec3::Y * height + direction * self.rng.sym(0.014),
                     across: direction,
                     timber,
                     end_scale: Vec2::splat(0.5),
+                    tip_len: 0.08,
                     apex: 0.03,
+                    segments: 2,
+                    hew: 0.024,
+                    end_ao: [0.82, 1.0],
                     caps: [false, false],
                     role: Role::Stake,
                     slot: Slot::Primary,
                     uv_offset: Vec2::ZERO,
                     tint: Vec3::ONE,
                     ground_y: foot.y,
+                    seed: 0,
                 };
                 beam.from.y = foot.y - self.style.bury;
                 self.push_beam(beam);
@@ -702,17 +976,19 @@ impl Pieces<'_> {
         for post in &mut self.layout.beams {
             post.timber = self.style.stake;
             post.end_scale = Vec2::splat(0.55);
+            post.tip_len = 0.08;
             post.apex = 0.03;
         }
     }
 
-    /// As varas, tecidas à frente e atrás das estacas.
+    /// As varas, tecidas à frente e atrás das estacas ao longo de toda a altura da esteira.
     fn rods(&mut self) {
         let spans = self.layout.spans.clone();
         let slot = self.secondary();
         let rod = self.style.rod;
         let stake = self.style.stake;
         let amplitude = (stake.width + rod.width) * 0.5 * 0.92;
+        let rows = self.style.rod_rows.max(1);
         for span in spans {
             let (a, b) = (self.layout.posts[span.a], self.layout.posts[span.b]);
             let direction = horizontal(b.base - a.base);
@@ -726,16 +1002,26 @@ impl Pieces<'_> {
             let stakes = ((usable / self.style.stake_pitch.max(0.05)).round() as usize).max(1);
             let pitch = usable / stakes as f32;
             let samples = (usable / (pitch / 6.0)).ceil().max(8.0) as usize;
-            for row in 0..self.style.rod_rows.max(1) {
-                let height = 0.1 + row as f32 * rod.width * 1.02;
+            let span_height = (a.height + b.height) * 0.5;
+            let low = 0.07_f32;
+            let high = (span_height * 0.88).max(low + rod.width * rows as f32 * 0.95);
+            let step = if rows > 1 {
+                ((high - low) / (rows - 1) as f32).clamp(rod.width * 0.95, rod.width * 1.65)
+            } else {
+                0.0
+            };
+            for row in 0..rows {
+                let height = low + row as f32 * step;
+                let wobble = self.rng.sym(0.006);
                 let mut path = Vec::with_capacity(samples + 1);
                 let mut radius = Vec::with_capacity(samples + 1);
                 for sample in 0..=samples {
                     let t = sample as f32 / samples as f32;
                     let along = start.lerp(end, t);
                     let weave = amplitude * (std::f32::consts::PI * (t * stakes as f32 + row as f32)).cos();
-                    path.push(along + normal * weave + Vec3::Y * height);
-                    radius.push(rod.width * 0.5 * (1.0 - 0.35 * t));
+                    let wave_y = wobble * (std::f32::consts::TAU * t).sin();
+                    path.push(along + normal * weave + Vec3::Y * (height + wave_y));
+                    radius.push(rod.width * 0.5 * (1.0 - 0.30 * t));
                 }
                 let ground_y = a.base.y.min(b.base.y);
                 self.tube(path, radius, rod.sides.max(3), slot, ground_y);
@@ -743,7 +1029,8 @@ impl Pieces<'_> {
         }
     }
 
-    /// Ripas diagonais nos dois sentidos, recortadas à moldura do vão.
+    /// Ripas diagonais nos dois sentidos, recortadas à moldura do vão e
+    /// acompanhando a inclinação do terreno.
     fn lattice(&mut self) {
         let spans = self.layout.spans.clone();
         let slat = self.style.slat;
@@ -758,8 +1045,11 @@ impl Pieces<'_> {
             let normal = normal_of(direction);
             let start = a.base + direction * a.half();
             let end = b.base - direction * b.half();
-            let length = (end - start).length();
-            let ground_y = (a.base.y + b.base.y) * 0.5;
+            let length = Vec2::new(end.x - start.x, end.z - start.z).length();
+            if length < 0.05 {
+                continue;
+            }
+            let ground_y = a.base.y.min(b.base.y);
             let height = (a.height + b.height) * 0.5;
             let bounds_lo = Vec2::new(0.0, low * height);
             let bounds_hi = Vec2::new(length, high * height);
@@ -783,8 +1073,31 @@ impl Pieces<'_> {
                     if let Some((t0, t1)) = clip_line(origin, axis, lo, hi)
                         && t1 - t0 > 0.15
                     {
-                        let at = |t: f32| start + direction * (origin + axis * t).x + Vec3::Y * (origin + axis * t).y + side;
-                        self.beam(at(t0), at(t1), across, slat, Role::Slat, Slot::Primary, ground_y);
+                        let at = |t: f32| {
+                            let p = origin + axis * t;
+                            let u = (p.x / length).clamp(0.0, 1.0);
+                            let base = start.lerp(end, u);
+                            base + Vec3::Y * p.y + side
+                        };
+                        self.push_beam(Beam {
+                            from: at(t0),
+                            to: at(t1),
+                            across,
+                            timber: slat,
+                            end_scale: Vec2::ONE,
+                            tip_len: 0.0,
+                            apex: 0.0,
+                            segments: 1,
+                            hew: 0.0,
+                            end_ao: [0.80, 0.80],
+                            caps: [true; 2],
+                            role: Role::Slat,
+                            slot: Slot::Primary,
+                            uv_offset: Vec2::ZERO,
+                            tint: Vec3::ONE,
+                            ground_y,
+                            seed: 0,
+                        });
                     }
                     c += pitch;
                 }
@@ -832,8 +1145,8 @@ impl Pieces<'_> {
         }
     }
 
-    /// A folha do portão: dois montantes, travessas, diagonal, tábuas e as
-    /// ferragens; `open_deg` roda a folha no gonzo.
+    /// A folha do portão: dois montantes, travessas, diagonal, tábuas chanfradas
+    /// e ferragens em ferro batido com rebites; `open_deg` roda a folha no gonzo.
     fn gate(&mut self, open_deg: f32) {
         let Some(span) = self.layout.spans.first().copied() else {
             return;
@@ -852,9 +1165,10 @@ impl Pieces<'_> {
         let front = normal * (self.style.board.depth * 0.5 + self.style.rail.depth * 0.5);
         let at = |u: f32, y: f32| Vec3::new(hinge.x, y, hinge.z) + direction * u;
 
-        // Tábuas da folha, de montante a montante.
+        // Tábuas da folha, de montante a montante, com chanfro talhado no topo.
         let stile = self.style.board.width * 1.25;
-        let inner = (latch - hinge).length() - stile * 2.0 - 0.04;
+        let width = (latch - hinge).length();
+        let inner = width - stile * 2.0 - 0.04;
         let board = self.style.board;
         let count = if self.style.boards > 0 {
             self.style.boards
@@ -863,86 +1177,166 @@ impl Pieces<'_> {
         };
         let pitch = inner / count as f32;
         let leaf_start = self.layout.beams.len();
+        let studs_start = self.layout.studs.len();
         for index in 0..count {
             let u = stile + 0.02 + pitch * (index as f32 + 0.5);
-            self.beam(
-                at(u, bottom),
-                at(u, top),
-                direction,
-                Timber {
+            let board_top = top + self.rng.sym(0.015);
+            self.push_beam(Beam {
+                from: at(u, bottom),
+                to: at(u, board_top),
+                across: direction,
+                timber: Timber {
                     width: board.width.min(pitch - self.style.board_gap).max(0.03),
                     ..board
                 },
-                Role::Board,
-                Slot::Primary,
+                end_scale: Vec2::new(0.84, 0.55),
+                tip_len: 0.03,
+                apex: 0.01,
+                segments: 2,
+                hew: 0.014,
+                end_ao: [0.85, 1.0],
+                caps: [true, false],
+                role: Role::Board,
+                slot: Slot::Primary,
+                uv_offset: Vec2::ZERO,
+                tint: Vec3::ONE,
                 ground_y,
-            );
+                seed: 0,
+            });
         }
-        for u in [stile * 0.5, (latch - hinge).length() - stile * 0.5] {
-            self.beam(
-                at(u, bottom),
-                at(u, top),
-                direction,
-                Timber { width: stile, ..board },
-                Role::Board,
-                Slot::Primary,
+        for u in [stile * 0.5, width - stile * 0.5] {
+            self.push_beam(Beam {
+                from: at(u, bottom),
+                to: at(u, top + 0.02),
+                across: direction,
+                timber: Timber { width: stile, ..board },
+                end_scale: Vec2::new(0.84, 0.6),
+                tip_len: 0.035,
+                apex: 0.012,
+                segments: 2,
+                hew: 0.014,
+                end_ao: [0.85, 1.0],
+                caps: [true, false],
+                role: Role::Board,
+                slot: Slot::Primary,
+                uv_offset: Vec2::ZERO,
+                tint: Vec3::ONE,
                 ground_y,
-            );
+                seed: 0,
+            });
         }
-        let width = (latch - hinge).length();
         let rail = Timber {
-            width: self.style.rail.width * 1.3,
+            width: self.style.rail.width * 1.25,
             ..self.style.rail
         };
-        for y in [bottom + 0.07, top - 0.07] {
-            self.beam(
-                at(0.0, y) + front,
-                at(width, y) + front,
-                Vec3::Y,
-                rail,
-                Role::Rail,
-                Slot::Primary,
+        for y in [bottom + 0.10, top - 0.12] {
+            self.push_beam(Beam {
+                from: at(0.0, y) + front,
+                to: at(width, y) + front,
+                across: Vec3::Y,
+                timber: rail,
+                end_scale: Vec2::ONE,
+                tip_len: 0.0,
+                apex: 0.0,
+                segments: 3,
+                hew: 0.018,
+                end_ao: [0.80, 0.80],
+                caps: [true; 2],
+                role: Role::Rail,
+                slot: Slot::Primary,
+                uv_offset: Vec2::ZERO,
+                tint: Vec3::ONE,
                 ground_y,
-            );
+                seed: 0,
+            });
         }
-        let brace_from = at(0.0, bottom + 0.1) + front;
-        let brace_to = at(width, top - 0.1) + front;
+        let brace_from = at(0.02, bottom + 0.14) + front;
+        let brace_to = at(width - 0.02, top - 0.16) + front;
         let axis = (brace_to - brace_from).normalize_or_zero();
-        self.beam(
-            brace_from,
-            brace_to,
-            normal.cross(axis),
-            rail,
-            Role::Brace,
-            Slot::Primary,
+        self.push_beam(Beam {
+            from: brace_from,
+            to: brace_to,
+            across: normal.cross(axis),
+            timber: rail,
+            end_scale: Vec2::ONE,
+            tip_len: 0.0,
+            apex: 0.0,
+            segments: 3,
+            hew: 0.016,
+            end_ao: [0.76, 0.76],
+            caps: [true; 2],
+            role: Role::Brace,
+            slot: Slot::Primary,
+            uv_offset: Vec2::ZERO,
+            tint: Vec3::ONE,
             ground_y,
-        );
-        let iron = Timber::hewn(0.035, 0.008, 0.0);
-        let latch_from = at(width - 0.14, (bottom + top) * 0.5) + front;
-        self.beam(
-            latch_from,
-            latch_from + direction * 0.24,
-            Vec3::Y,
-            Timber { width: 0.03, ..iron },
-            Role::Hardware,
-            Slot::Iron,
-            ground_y,
-        );
-        let leaf_end = self.layout.beams.len();
-        // As dobadouras ficam com o poste: não rodam com a folha.
-        let strap_front = normal * (self.style.board.depth * 0.5 + 0.008);
+            seed: 0,
+        });
+        // Ferragens de ferro batido: tiras das dobradiças com rebites e tranca (rodam com a folha).
+        let iron = Timber::hewn(0.055, 0.012, 0.15);
+        let strap_front = normal * (self.style.board.depth * 0.5 + 0.01);
+        let strap_len = (width * 0.42).clamp(0.42, 0.78);
         for t in [0.18, 0.82] {
             let y = bottom + (top - bottom) * t;
             self.beam(
-                at(-0.02, y) + strap_front,
-                at(0.42, y) + strap_front,
+                at(0.0, y) + strap_front,
+                at(strap_len, y) + strap_front,
                 Vec3::Y,
                 iron,
                 Role::Hardware,
                 Slot::Iron,
                 ground_y,
             );
+            // Rebites forjados ao longo da tira de ferro.
+            let rivet_face = strap_front + normal * (iron.depth * 0.5 + 0.002);
+            for frac in [0.22, 0.55, 0.86] {
+                self.layout.studs.push(Stud {
+                    at: at(strap_len * frac, y) + rivet_face,
+                    normal,
+                    radius: 0.014,
+                });
+            }
         }
+        // Chapa e tranca do fecho no lado oposto ao gonzo.
+        let latch_y = (bottom + top) * 0.5;
+        let latch_plate = Timber::hewn(0.14, 0.014, 0.15);
+        self.beam(
+            at(width - 0.16, latch_y - 0.08) + front + normal * (rail.depth * 0.5),
+            at(width - 0.16, latch_y + 0.08) + front + normal * (rail.depth * 0.5),
+            direction,
+            latch_plate,
+            Role::Hardware,
+            Slot::Iron,
+            ground_y,
+        );
+        let latch_from = at(width - 0.18, latch_y) + front + normal * (rail.depth * 0.5 + 0.014);
+        self.beam(
+            latch_from,
+            latch_from + direction * 0.28,
+            Vec3::Y,
+            Timber::hewn(0.036, 0.016, 0.15),
+            Role::Hardware,
+            Slot::Iron,
+            ground_y,
+        );
+        let leaf_end = self.layout.beams.len();
+        let studs_end = self.layout.studs.len();
+
+        // Gonzos fixos no poste da dobradiça (não rodam com a folha).
+        let pintle = Timber::round(0.032, 6);
+        for t in [0.18, 0.82] {
+            let y = bottom + (top - bottom) * t;
+            self.beam(
+                at(-0.04, y - 0.045) + strap_front,
+                at(-0.04, y + 0.045) + strap_front,
+                direction,
+                pintle,
+                Role::Hardware,
+                Slot::Iron,
+                ground_y,
+            );
+        }
+
         let open = -open_deg.to_radians();
         if open != 0.0 {
             let rotation = Quat::from_rotation_y(open);
@@ -951,6 +1345,10 @@ impl Pieces<'_> {
                     *point = hinge + rotation * (*point - hinge);
                 }
                 beam.across = rotation * beam.across;
+            }
+            for stud in &mut self.layout.studs[studs_start..studs_end] {
+                stud.at = hinge + rotation * (stud.at - hinge);
+                stud.normal = rotation * stud.normal;
             }
         }
     }
@@ -1140,7 +1538,7 @@ mod tests {
         let style = plank_board();
         let fence = build("0 0 3 0", &style, 5);
         let boards: Vec<&Beam> = fence.beams.iter().filter(|beam| beam.role == Role::Board).collect();
-        assert_eq!(boards.len(), 18, "18 tábuas por vão, como a predefinição pede");
+        assert_eq!(boards.len(), style.boards as usize, "tábuas por vão como a predefinição pede");
         let lengths: Vec<f32> = boards.iter().map(|board| board.to.y - board.from.y).collect();
         for length in &lengths {
             assert!(*length >= style.board_length.x && *length <= style.board_length.y, "{lengths:?}");
@@ -1150,6 +1548,11 @@ mod tests {
         assert!(max - min > 0.05, "topos desiguais: {lengths:?}");
         // As tábuas pregam-se à frente das travessas (a cara +Z de quem vai de oeste para este).
         assert!(boards.iter().all(|board| board.from.z > 0.03));
+        // O remate superior (`cap_rail`) aparece como trim perto do topo.
+        assert!(
+            fence.beams.iter().any(|beam| beam.role == Role::Trim && beam.from.y > style.height * 0.85),
+            "remate superior do tapume"
+        );
         // A sobreposição `fence-boards` manda na contagem.
         let spec = FenceSpec {
             boards: Some(9),
@@ -1161,18 +1564,32 @@ mod tests {
     }
 
     #[test]
+    fn tabuas_e_pregos_acompanham_a_rampa() {
+        let style = plank_board();
+        let slope = |x: f32, _: f32| Some(2.0 + x * 0.2);
+        let fence = layout(&spec("0 0 3 0", false), &style, &FenceFrame::default(), &slope, 5).unwrap();
+        let boards: Vec<&Beam> = fence.beams.iter().filter(|beam| beam.role == Role::Board).collect();
+        assert!(boards.iter().all(|b| b.from.y > 2.0), "tábuas seguem a cota do terreno: {:?}", boards[0]);
+        let first_y = boards.first().unwrap().from.y;
+        let last_y = boards.last().unwrap().from.y;
+        assert!(last_y - first_y > 0.4, "tábuas sobem com a encosta: {first_y} -> {last_y}");
+        assert!(fence.studs.iter().all(|s| s.at.y > 2.2), "pregos acompanham a travessa na encosta");
+    }
+
+    #[test]
     fn estacas_e_paliçada_acabam_em_ponta() {
         let fence = kind("picket", "0 0 3 0", 1);
         let boards: Vec<&Beam> = fence.beams.iter().filter(|beam| beam.role == Role::Board).collect();
-        assert!(boards.len() > 20, "{}", boards.len());
-        assert!(boards.iter().all(|board| board.end_scale.x == 0.0), "ponta de estaca");
+        assert!(boards.len() >= 18, "{}", boards.len());
+        assert!(boards.iter().all(|board| board.end_scale.x == 0.0 && board.tip_len > 0.05), "ponta de estaca com ombro");
         assert!(boards.iter().all(|board| board.timber.width < 0.1), "estaca estreita");
 
         let fence = kind("palisade", "0 0 3 0", 1);
         let logs: Vec<&Beam> = fence.beams.iter().filter(|beam| beam.role == Role::Board).collect();
-        assert!(logs.len() >= 12, "{}", logs.len());
+        assert!(logs.len() >= 10, "{}", logs.len());
         assert!(logs.iter().all(|log| log.slot == Slot::Primary && log.timber.width > 0.1));
-        assert!(logs.iter().all(|log| log.end_scale.x == 0.0), "tronco em ponta");
+        assert!(logs.iter().all(|log| log.end_scale.x == 0.0 && log.tip_len > 0.2), "tronco com ponta talhada");
+        assert!(logs.iter().all(|log| log.from.y < -0.1 && log.to.y > 1.55), "troncos enterrados e à altura da paliçada");
         // As travessas da paliçada ficam atrás dos troncos.
         let rails: Vec<&Beam> = fence.beams.iter().filter(|beam| beam.role == Role::Rail).collect();
         assert_eq!(rails.len(), 4, "duas por vão, dois vãos");
@@ -1197,8 +1614,10 @@ mod tests {
         // As duas filas vizinhas estão em lados opostos à mesma estaca.
         let (first, second) = (&fence.tubes[0].path, &fence.tubes[1].path);
         assert!(first[0].z * second[0].z < 0.0);
-        // As filas empilham-se de baixo para cima.
+        // As filas empilham-se de baixo para cima e cobrem quase toda a altura.
         assert!(second[0].y > first[0].y);
+        let top_row = fence.tubes.last().unwrap().path[0].y;
+        assert!(top_row > style.height * 0.75, "varas sobem até {top_row} m em {}", style.height);
     }
 
     #[test]
@@ -1260,9 +1679,9 @@ mod tests {
         assert_eq!(rails.len(), 6);
         let mut heights: Vec<f32> = rails.iter().map(|rail| (rail.from.y + rail.to.y) * 0.5).collect();
         heights.sort_by(f32::total_cmp);
-        for level in [0.38, 0.58, 0.78] {
+        for level in [0.36, 0.57, 0.78] {
             assert!(
-                heights.iter().copied().filter(|y| (y - level * 1.2).abs() < 0.08).count() >= 2,
+                heights.iter().copied().filter(|y| (y - level * 1.22).abs() < 0.08).count() >= 2,
                 "nível {level}: {heights:?}"
             );
         }
@@ -1276,6 +1695,7 @@ mod tests {
         assert!(closed.posts.iter().all(|post| post.strong));
         assert!(closed.beams.iter().any(|beam| beam.slot == Slot::Iron), "ferragens");
         assert!(closed.beams.iter().any(|beam| beam.role == Role::Brace), "travessa diagonal");
+        assert!(!closed.studs.is_empty(), "rebites nas dobradiças");
         // A folha fica dentro do vão, fechada.
         assert!(closed.beams.iter().filter(|beam| beam.role == Role::Board).all(|beam| beam.from.x > 0.0 && beam.from.x < 2.6));
 
@@ -1284,17 +1704,23 @@ mod tests {
         let line = spec("0 0 2.6 0", false);
         let open = layout(&line, &open_style, &FenceFrame::default(), &flat, 1).unwrap();
         assert!(open.beams.iter().any(|beam| beam.to.z > 0.5), "a folha saiu da linha da cerca");
-        // As dobadouras (junto ao gonzo) ficam onde estavam.
-        let straps = |fence: &FenceLayout| {
+        // Os gonzos fixos no poste ficam parados, enquanto as tiras das dobradiças rodam com a folha.
+        let pintles = |fence: &FenceLayout| {
             fence
                 .beams
                 .iter()
-                .filter(|beam| beam.role == Role::Hardware && beam.from.x < 0.1)
+                .filter(|beam| beam.role == Role::Hardware && (beam.to.y - beam.from.y).abs() > 0.05 && beam.from.x < 0.2)
                 .map(|beam| (beam.from, beam.to))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(straps(&closed).len(), 2, "duas dobadouras");
-        assert_eq!(straps(&closed), straps(&open));
+        assert_eq!(pintles(&closed).len(), 2, "dois gonzos fixos no poste");
+        assert_eq!(pintles(&closed), pintles(&open));
+        let open_straps: Vec<&Beam> = open
+            .beams
+            .iter()
+            .filter(|beam| beam.role == Role::Hardware && (beam.to.z - beam.from.z).abs() > 0.2)
+            .collect();
+        assert!(open_straps.len() >= 2, "tiras das dobradiças rodam com a folha: {:?}", open_straps);
     }
 
     #[test]

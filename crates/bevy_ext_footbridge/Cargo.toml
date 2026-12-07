@@ -1,0 +1,39 @@
+[package]
+name = "bevy_ext_footbridge"
+version.workspace = true
+edition.workspace = true
+description = "Pontes procedurais para Bevy sobre as peças do bevy_ext_fence: tabuleiro de tábuas pendente com cordas, ou de vigas com guarda-corpos e pilares, gerados a partir de uma linha autorada"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["bevy", "bridge", "footbridge", "procedural", "gamedev"]
+categories = ["game-development", "rendering"]
+
+[features]
+default = ["physics"]
+# Colisores Avian: o tabuleiro (caixas que seguem a curva) e os guardas, na entidade da ponte.
+physics = ["dep:avian3d", "bevy_ext_fence/physics"]
+
+[dependencies]
+bevy = { workspace = true, features = [
+    "std",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_mesh",
+    "bevy_color",
+    "bevy_image",
+    "bevy_scene",
+] }
+bevy_ext_scene.workspace = true
+bevy_ext_fence.workspace = true
+bevy_ext_gltf = { workspace = true, default-features = false, features = ["textures"] }
+avian3d = { version = "0.8", default-features = false, features = [
+    "3d",
+    "parry-f32",
+], optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

@@ -254,11 +254,11 @@ impl Default for FenceStyle {
 }
 
 fn post() -> Timber {
-    Timber::hewn(0.14, 0.14, 0.12)
+    Timber::hewn(0.16, 0.16, 0.22)
 }
 
 fn rail() -> Timber {
-    Timber::hewn(0.10, 0.07, 0.14)
+    Timber::hewn(0.12, 0.08, 0.20)
 }
 
 /// Pastagem: duas travessas de carvalho encastradas — a cerca do Vale.
@@ -267,40 +267,40 @@ pub fn pasture_rail() -> FenceStyle {
         key: "pasture_rail".into(),
         label: "Travessas de pastagem".into(),
         kind: FenceKind::Rail,
-        height: 1.2,
+        height: 1.22,
         spacing: 3.0,
         post: post(),
         corner_scale: 1.25,
         bury: 0.35,
-        post_tilt_deg: 2.0,
+        post_tilt_deg: 2.2,
         rails: 2,
         rail: rail(),
-        rail_heights: vec![0.38, 0.78],
-        tenon: 0.05,
+        rail_heights: vec![0.36, 0.78],
+        tenon: 0.065,
         slope_follow: SlopeFollow::Rake,
         boards: 0,
-        board: Timber::hewn(0.15, 0.028, 0.1),
-        board_length: Vec2::new(1.0, 1.15),
+        board: Timber::hewn(0.155, 0.032, 0.16),
+        board_length: Vec2::new(1.02, 1.18),
         board_top: BoardTop::Chamfer,
-        board_gap: 0.012,
+        board_gap: 0.014,
         cap_rail: false,
         brace: Brace::Off,
-        slat: Timber::hewn(0.05, 0.02, 0.1),
-        slat_pitch: 0.18,
+        slat: Timber::hewn(0.055, 0.024, 0.14),
+        slat_pitch: 0.22,
         slat_angle_deg: 45.0,
-        stake: Timber::round(0.055, 7),
-        stake_pitch: 0.5,
-        rod: Timber::round(0.028, 5),
-        rod_rows: 8,
-        rope: Timber::round(0.03, 6),
-        rope_sag: 0.1,
+        stake: Timber::round(0.062, 7),
+        stake_pitch: 0.48,
+        rod: Timber::round(0.034, 5),
+        rod_rows: 18,
+        rope: Timber::round(0.038, 6),
+        rope_sag: 0.11,
         gate_open_deg: 0.0,
         material: "wood_oak_hewn".into(),
         secondary_material: String::new(),
         tile_m: 1.2,
-        weather_height: 0.28,
-        weather_tint: Color::srgb(0.62, 0.58, 0.47),
-        tint_spread: 0.07,
+        weather_height: 0.34,
+        weather_tint: Color::srgb(0.56, 0.54, 0.42),
+        tint_spread: 0.095,
         seed: 51119,
     }
 }
@@ -310,10 +310,10 @@ pub fn paddock_3rail() -> FenceStyle {
     FenceStyle {
         key: "paddock_3rail".into(),
         label: "Curral de três travessas".into(),
-        height: 1.25,
+        height: 1.28,
         spacing: 2.6,
         rails: 3,
-        rail_heights: vec![0.3, 0.58, 0.86],
+        rail_heights: vec![0.28, 0.56, 0.85],
         ..pasture_rail()
     }
 }
@@ -325,9 +325,10 @@ pub fn plank_board() -> FenceStyle {
         key: "plank_board".into(),
         label: "Tapume de tábuas".into(),
         kind: FenceKind::Plank,
-        height: 1.3,
-        boards: 18,
-        board_length: Vec2::new(0.95, 1.12),
+        height: 1.35,
+        boards: 16,
+        board_length: Vec2::new(1.02, 1.18),
+        cap_rail: true,
         ..pasture_rail()
     }
 }
@@ -338,11 +339,11 @@ pub fn picket() -> FenceStyle {
         key: "picket".into(),
         label: "Estacas".into(),
         kind: FenceKind::Picket,
-        height: 1.0,
-        board: Timber::hewn(0.075, 0.022, 0.1),
-        board_length: Vec2::new(0.82, 0.9),
+        height: 1.05,
+        board: Timber::hewn(0.085, 0.026, 0.16),
+        board_length: Vec2::new(0.84, 0.94),
         board_top: BoardTop::Point,
-        board_gap: 0.055,
+        board_gap: 0.052,
         ..pasture_rail()
     }
 }
@@ -353,15 +354,19 @@ pub fn palisade() -> FenceStyle {
         key: "palisade".into(),
         label: "Paliçada".into(),
         kind: FenceKind::Palisade,
-        height: 1.9,
-        spacing: 2.4,
-        post: Timber::round(0.17, 8),
+        height: 1.95,
+        spacing: 2.5,
+        post: Timber::round(0.19, 8),
         rails: 2,
-        rail_heights: vec![0.3, 0.8],
-        board: Timber::round(0.14, 8),
-        board_gap: 0.012,
+        rail: Timber::hewn(0.14, 0.09, 0.22),
+        rail_heights: vec![0.26, 0.70],
+        board: Timber::round(0.16, 8),
+        board_length: Vec2::new(1.62, 2.08),
+        board_gap: 0.014,
         board_top: BoardTop::Point,
         material: "wood_pine_dark".into(),
+        weather_height: 0.44,
+        weather_tint: Color::srgb(0.48, 0.54, 0.34),
         ..pasture_rail()
     }
 }
@@ -372,9 +377,9 @@ pub fn wattle() -> FenceStyle {
         key: "wattle".into(),
         label: "Varas entretecidas".into(),
         kind: FenceKind::Wattle,
-        height: 1.0,
+        height: 1.02,
         spacing: 2.2,
-        post: Timber::round(0.09, 7),
+        post: Timber::round(0.095, 7),
         rails: 0,
         material: "wood_hazel_rod".into(),
         secondary_material: "wood_hazel_rod".into(),
@@ -388,10 +393,10 @@ pub fn lattice() -> FenceStyle {
         key: "lattice".into(),
         label: "Treliça".into(),
         kind: FenceKind::Lattice,
-        height: 1.5,
-        spacing: 2.0,
+        height: 1.48,
+        spacing: 2.1,
         rails: 2,
-        rail_heights: vec![0.08, 0.97],
+        rail_heights: vec![0.08, 0.95],
         material: "wood_lime_washed".into(),
         ..pasture_rail()
     }
@@ -403,7 +408,8 @@ pub fn crossbuck() -> FenceStyle {
         key: "crossbuck".into(),
         label: "Cruzetas".into(),
         kind: FenceKind::Crossbuck,
-        height: 1.3,
+        height: 1.32,
+        rail_heights: vec![0.20, 0.88],
         brace: Brace::Cross,
         material: "wood_shelter_pine".into(),
         ..pasture_rail()
@@ -416,10 +422,11 @@ pub fn rope() -> FenceStyle {
         key: "rope".into(),
         label: "Cordas".into(),
         kind: FenceKind::Rope,
-        height: 0.95,
-        spacing: 2.4,
+        height: 0.98,
+        spacing: 2.5,
+        post: Timber::round(0.16, 8),
         rails: 2,
-        rail_heights: vec![0.7, 0.94],
+        rail_heights: vec![0.52, 0.86],
         material: "wood_shelter_pine".into(),
         secondary_material: "rope_hemp".into(),
         ..pasture_rail()
@@ -432,9 +439,10 @@ pub fn gate() -> FenceStyle {
         key: "gate".into(),
         label: "Portão".into(),
         kind: FenceKind::Gate,
-        height: 1.6,
+        height: 1.65,
         boards: 9,
-        board: Timber::hewn(0.13, 0.03, 0.1),
+        board: Timber::hewn(0.14, 0.034, 0.18),
+        board_length: Vec2::new(1.30, 1.42),
         material: "wood_oak_hewn".into(),
         ..pasture_rail()
     }
@@ -552,7 +560,7 @@ impl Default for FenceSettings {
         Self {
             default_style: "pasture_rail".into(),
             materials_root: "/assets/textures/".into(),
-            iron_color: Color::srgb(0.16, 0.165, 0.17),
+            iron_color: Color::srgb(0.20, 0.21, 0.23),
             batch: 8,
         }
     }
@@ -650,14 +658,14 @@ mod tests {
         };
         // Mais travessas do que alturas na predefinição: por igual entre a mais baixa e a mais alta.
         let mut spec = FenceSpec { points: "0 0 3 0".into(), rails: Some(3), ..Default::default() };
-        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.38, 0.58, 0.78]);
+        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.36, 0.57, 0.78]);
         spec.rails = Some(5);
-        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.38, 0.48, 0.58, 0.68, 0.78]);
+        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.36, 0.465, 0.57, 0.675, 0.78]);
         // Menos: ficam as primeiras.
         spec.rails = Some(1);
-        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.38]);
+        near(resolve(&spec, &pasture_rail()).rail_fractions(), &[0.36]);
         // Igual à predefinição: não muda nada.
-        near(paddock_3rail().rail_fractions(), &[0.3, 0.58, 0.86]);
+        near(paddock_3rail().rail_fractions(), &[0.28, 0.56, 0.85]);
         // Sem alturas não há travessas.
         assert!(FenceStyle { rail_heights: Vec::new(), ..pasture_rail() }.rail_fractions().is_empty());
     }
