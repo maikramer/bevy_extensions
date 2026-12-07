@@ -43,7 +43,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The crates without internal version-deps can be verified fully.
       - run: cargo publish --dry-run --locked -p bevy_ext_core
-      - run: cargo publish --dry-run --locked -p bevy_ext_grass
+      # Without the default `fork` feature: its fields only exist in the
+      # vendored fork (`vendor/bevy_grass`), and the published crate builds
+      # against the registry's `bevy_grass`.
+      - run: cargo publish --dry-run --locked --no-default-features --features avian -p bevy_ext_grass
       - run: cargo publish --dry-run --locked -p bevy_ext_world
       - run: cargo publish --dry-run --locked -p bevy_ext_gltf
       - run: cargo publish --dry-run --locked -p bevy_voxel_terrain

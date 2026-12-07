@@ -2,6 +2,60 @@
 
 ## Não publicado
 
+- `bevy_ext_footbridge` (new crate) + `bevy_ext_scene::BridgeSpec`: a bridge is
+  an authored line — an `<Entity>` with `bridge-points` (the ends of the deck,
+  `x z` or `x y z`) and `bridge-style`, with optional overrides
+  (`bridge-kind`, `-width`, `-rise`, `-end-lift`, `-spacing`, `-material`,
+  `-seed`, `-collider`, `-follow`) — and the deck is generated from rules. It
+  is built **on** `bevy_ext_fence` rather than beside it: it reuses `Timber`,
+  `Beam`/`Tube`, `mesh::build_with`, `FenceMaterials` and the
+  `FenceGroundProvider`, and only adds the deck curve and the rules of each
+  family. `rope` is the archipelago's rope bridge (loose transverse planks that
+  sag on two poles, posts outside the deck with two hemp ropes per side in
+  catenary with lashings, a taller anchor post set back on each bank and a guy
+  to the ground); `plank` is the village bridge (planks on beams, edge kerbs, a
+  two-rail guard and pile piers) and, without posts, the jetty. `layout` is
+  pure and deterministic; the collider is a chain of boxes whose top face
+  passes through the deck curve, so the hero walks the sag and the arch. Three
+  presets (`rope_plank`, `beam_plank`, `jetty_plank`), `BridgeStyle`/
+  `BridgeSettings` are Reflect components. 30 tests + doctest. The crate is
+  named *footbridge* so it cannot be mistaken for the debug bridge
+  (`bevy_ext_bridge_protocol`/`_runtime`). Found by its own tests and fixed
+  before the first live run: a remainder of 1.5–1.9 planks used to split into
+  two thin planks (the plank count is now fixed up front and each plank's
+  randomness is corrected by the following ones). Found in the first live run
+  and fixed: `BridgeSettingsPlugin` added `SceneSpecPlugin`, which the host
+  app already adds — Bevy refuses a duplicate plugin and the game panicked at
+  startup; a test now mounts the plugins together. Verified live afterwards:
+  the collider follows the deck curve (1.37 m at mid-span of a 14 m rope
+  bridge whose ends sit at 2.00), the guards stop a ray 0.74 m off the axis,
+  and the hero dropped onto the sagging deck stands 4 cm above it, as on the
+  ground.
+- `bevy_ext_terrain_runtime::ocean`: the ocean mirror is an adaptive mesh over
+  the terrain — 14 m cells in open water, divided down to 1.75 m only where a
+  cell holds land AND water, balanced 2:1 and stitched (no T-junctions); beyond
+  the terrain the 320 m strips stay as they were. The depth travels on the
+  vertices, so with a uniform 14 m grid every islet smaller than a cell sat in
+  a pale tray of "shallow" water the size of the cell (the Vael's archipelago,
+  2026-11-25). A uniform shoal stays coarse: there the interpolation is exact.
+  5 tests (a watertight partition of the terrain, no coarse land-to-deep
+  triangle, the strips beyond the terrain closing the mirror). Found in the
+  first live run and fixed: a strip beyond the terrain indexes a corner that
+  falls over the terrain, which the first version never emitted — the game
+  panicked at bootstrap; the test that reproduces it uses an ocean wider than
+  the terrain.
+- `bevy_ext_fence`: additive, for the bridges — `mesh::Surface` and
+  `mesh::build_with` (the surface parameters given directly, without a
+  `FenceStyle`), and the roles `Deck`, `Stringer`, `Kerb` and `Pile`.
+- `bevy_ext_world`: lists in components now survive the round trip. Reading was
+  `T::default()` followed by `try_apply` of the partial, and Bevy applies a
+  list element by element over the elements already there — so an empty list
+  in the document did nothing and a shorter one kept the tail of the default
+  (`rail_heights: []` read back as `[0.42, 1.0]`; clearing or shortening a
+  list in the inspector never reached the game). `bsn::value::from_document`
+  keeps the value `bsn_value_to_reflect` already built (missing fields are the
+  type's default, as before); the settings, node-spec and terrain readers go
+  through it.
 - `bevy_ext_fence` (new crate) + `bevy_ext_scene::FenceSpec`: a fence is an
   authored line — an `<Entity>` with `fence-points`/`fence-style` and optional
   overrides (`fence-*`, including `fence-open` for the leaf of a gate) — and

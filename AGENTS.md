@@ -42,6 +42,25 @@ não Unity/three.js.
   `FenceGround`; as predefinições (`FenceStyle`) e `FenceSettings` são
   componentes `Reflect` de `world/settings/fences.bsn`. O mesmo crate corre na
   extensão `extensions/bevy_ext_fence_jackdaw` (preview no editor).
+- **`crates/bevy_ext_footbridge`** — pontes procedurais **sobre as peças das
+  cercas** (`bevy_ext_scene::BridgeSpec`, 2026-11-24): depende do
+  `bevy_ext_fence` e usa o seu `Timber`, `Beam`/`Tube`, `mesh::build_with`,
+  `FenceMaterials` e `FenceGroundProvider` — só acrescenta a curva do
+  tabuleiro e as regras de cada família (`rope`: tábuas que pendem com cordas
+  e amarrações; `plank`: vigas, guarda-corpo e pilares; sem moirões, o cais).
+  O colisor é uma corrente de caixas cuja face de cima passa pela curva (o
+  herói anda a curva). O nome `footbridge` evita a homonímia com a bridge de
+  debug (`bevy_ext_bridge_protocol`/`_runtime`); o gate do Vael é
+  `VAEL_FOOTBRIDGE`.
+- **`crates/bevy_ext_building`** — sistema de edifícios vivos (`bevy_ext_scene::BuildingSpec`,
+  2026-11-26): ciclo de vida determinístico, trepadeiras 3D procedurais que
+  crescem com o tempo (e mudam com a estação), degradação gradual para ruínas
+  (telhados arrancados com caibros partidos, entulho na base, peças destacáveis
+  com física Avian: portadas, portas, tijolos, telhas e vigas), integração com
+  neve (`BuildingRoofBreachedEvent`) e preparação completa para incêndios
+  (`FireState`, propagação pelo vento, extinção pela chuva, `BuildingFireAnchor`).
+  Predefinições (`BuildingProfile`/`BuildingSettings`) em `world/settings/buildings.bsn`;
+  gate do Vael: `VAEL_BUILDINGS`.
 
 ## Mundos estáticos + edição por agentes (2026-10-13) — LER PRIMEIRO
 
@@ -256,7 +275,7 @@ project:                     # config.yaml — sem este bloco o mundo é de uma 
 ## Bevy 0.20 (WESL + forks vendored + OIT)
 
 * **WESL substituiu o naga_oil** — os shaders do motor são `.wesl`: `#import a::b::{x}` → `import a::b::{x};` (imports no topo, podem ser condicionais), `#ifdef X` → `@if(X)` (anexado a declarações/instruções; blocos `@if(BINDLESS) { … } @else { … }` embrulham regiões inteiras), `#{CONST}` → `constants::CONST` (defs numéricas), e os módulos do PBR ganharam o prefixo `bevy_pbr::render::` (`prepass_utils`→`bevy_pbr::prepass::utils`, `ssao_utils`→`bevy_pbr::ssao::utils`). Os ficheiros gerados em `<mundo>/shaders/` são `.wesl`; WGSL puro SEM diretivas continua válido (`AERIAL_WGSL`/`water_ssr` ficam `from_wgsl`). Harnesses: `tests/common/mod.rs` compila WESL com `wesl::compile` + stubs por módulo + o módulo especial `constants` — o padrão do `bevy_shader::shader_cache`.
-* **bevy 0.20.1 do crates.io** (0.20.0 final a 2026-10-08; a tabela `[patch.crates-io]` de tags git foi removida e o único patch restante é o `rerecast` com fixes locais). Os crates do ecossistema ainda sem versão bevy-0.20 publicada vivem em `vendor/` (bevy_rerecast[_core], bevy_landmass, landmass_rerecast, rerecast — o fork `bevy_rapier3d` saiu a 2026-10-18: o upstream 0.37.0 é a versão oficial bevy-0.20. Proveniência e condições de des-vendor em [`vendor/FORKS_020.md`](vendor/FORKS_020.md)).
+* **bevy 0.20.1 do crates.io** (0.20.0 final a 2026-10-08; a tabela `[patch.crates-io]` de tags git foi removida e os patches restantes são o `rerecast` com fixes locais e o `bevy_audionimbus` 0.2.1 com o fix do orçamento de reflexos do Steam Audio, [`vendor/bevy_audionimbus/VAEL_PATCH.md`](vendor/bevy_audionimbus/VAEL_PATCH.md)). Os crates do ecossistema ainda sem versão bevy-0.20 publicada vivem em `vendor/` (bevy_rerecast[_core], bevy_landmass, landmass_rerecast, rerecast — o fork `bevy_rapier3d` saiu a 2026-10-18: o upstream 0.37.0 é a versão oficial bevy-0.20. Proveniência e condições de des-vendor em [`vendor/FORKS_020.md`](vendor/FORKS_020.md)).
 * **OIT** (transparência order-independent, opt-in `VAEL_OIT=1`): o gate é o componente `OrderIndependentTransparencySettings` na câmara (postfx.rs `oit_requested`); materiais `AlphaMode::Blend/Add` participam por omissão (`enable_oit()` default true), a ÁGUA fica fora (`WaterExtension::enable_oit() = false`).
 * **Reads/writes por sistema no profiler** (tab Sistemas, `viber debug prof --tab sistemas`): `ScheduleData` do `bevy_dev_tools` — os mesmos dados do BRP `schedule.graph`.
 
@@ -328,7 +347,9 @@ de frame — o `desempenho` é o preset dos 60 fps. Fonte:
 ### Relva GPU (`bevy_ext_grass`)
 
 A relva é o crate reutilizável [`crates/bevy_ext_grass`](crates/bevy_ext_grass)
-sobre o `bevy_grass` (0.20.6): o jogo implementa `GrassTerrain` (altura,
+sobre o `bevy_grass` (fork em [`vendor/bevy_grass`](vendor/bevy_grass), tag
+v0.20.6 + melhorias locais de performance/densidade/variedade — diff e suíte
+no `VAEL_PATCH.md`): o jogo implementa `GrassTerrain` (altura,
 regras de sítio, bioma) e `GrassFieldLayout`, e o crate faz o bake, os
 estilos, o vento e o trampling avian3d. O Vael tem só o adaptador em
 [`../Vael/src/grass.rs`](../Vael/src/grass.rs). Os talos nascem em
@@ -351,6 +372,22 @@ execution o crate avisa uma vez e não desenha nada — não há fallback de mal
 fundida. O toggle "relva" do profiler é registado pelo `VaelGrassPlugin`, e a
 extensão `extensions/bevy_ext_grass_jackdaw` dá o painel "Relva" no editor
 (settings/paletas em `world/settings/grass.bsn`).
+
+**O fork e a feature `fork`.** O que o `vendor/bevy_grass` acrescenta ao
+upstream está listado no seu `VAEL_PATCH.md` (hoje: **comprimento** —
+`GrassBlade::height_bias` e `GrassVariation::{height_patches,
+height_patch_size}`; **cabeças** — `GrassBlade::{head_shape, heart_color,
+heart}` (disco virado para a câmara, com miolo) e `head_bulge` (espiga em
+fuso), flag `GRASS_HEAD`, só em LOD0; e o grupo de presets
+`GrassStyle::VAEL`: `FLOWERING_MEADOW`, `WHEAT_FIELD`, `PASTURE`). Esses campos chegam ao `.bsn` pela feature **`fork`** do
+`bevy_ext_grass` (por omissão), que o jogo e a extensão do Jackdaw têm de ter
+ligada os dois; o pacote publicado verifica-se sem ela, porque o `.crate`
+compila contra o registry (`ci.yml` e `tools/publish.sh` já passam
+`--no-default-features --features avian`). Para mexer no renderer: suíte do
+fork dentro de `vendor/bevy_grass` (`cargo test --features avian`,
+`-- --ignored gpu` — os testes GPU são os únicos que apanham erros de WGSL —,
+`--example bench`, `fmt --check`, `clippy --all-targets -- -D warnings`) e
+depois `cargo test -p bevy_ext_grass` aqui e `cargo check -p vael` no Vael.
 
 > **Ao medir performance:** a janela tem de estar VISÍVEL. Ocluída, o
 > compositor estrangula a apresentação e o `render.prepare_views` salta de 8

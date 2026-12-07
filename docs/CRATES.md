@@ -16,6 +16,33 @@ driver NV (materiais/shaders custom) avaliado, (4) manutenção ativa do crate.
 > [`../../Vael/docs/PACKAGES.md`](../../Vael/docs/PACKAGES.md). Este
 > documento continua a ser o registo de adoção de dependências da engine.
 
+## 2026-11-29 — `noetic` (vida selvagem do Vael)
+
+[`Heryk13/noetic`](https://github.com/Heryk13/noetic) 0.0.2 (MIT/Apache):
+runtime + editor de cérebros de animais que "parecem vivos" — necessidades,
+sentidos limitados (visão de cone, audição, olfacto com vento, menos à
+noite), personalidade, reacções (congelar, alarmar, fugir, esconder),
+manadas com líder, marcas de cheiro, rotina dia/noite. Só pensa: cada passo
+fixo escreve um `MoveIntent` e o jogo move o corpo com a sua navegação.
+Adoptado para a vida selvagem do Vael (`Vael/src/fauna/wildlife/`,
+`Vael/docs/WILDLIFE.md`); não substitui nenhuma roda nossa — é capacidade
+nova — e não toca em materiais nem shaders (risco de driver NV: nenhum).
+
+Contra os critérios: (1) compatibilidade Bevy **só por vendor** — o crate
+fixa `bevy = "=0.20.0"` e o workspace usa `0.20.1`; (2) n/a; (3) sem risco;
+(4) um autor, 99 commits em seis semanas (15 no dia da adopção), 0 estrelas,
+sem CI nem benches — activo, mas muito jovem: o fork fica num SHA e sobe a
+decisão explícita.
+
+Ligado por **path-dep** do `Cargo.toml` do Vael, com workspace próprio em
+`vendor/noetic` (excluído deste workspace); detalhe, o que ficou de fora da
+cópia e como actualizar em [`../vendor/noetic/VAEL_PATCH.md`](../vendor/noetic/VAEL_PATCH.md).
+Suíte a 2026-11-29 em Bevy 0.20.1: núcleo 119, runtime 3.
+
+O que o crate **não** traz e o Vael constrói por cima: predação, quantidade de
+comida, eventos de morte/ruído/dano. Os pontos de extensão são campos públicos
+do upstream, por isso o fork é e deve continuar a ser um patch de uma linha.
+
 ## 2026-11-11 — des-vendorização da navegação
 
 Os três crates de navegação saíram no crates.io com Bevy 0.20 em
@@ -105,7 +132,7 @@ order }` do crate substitui o peso manual do foot IK.
 | `notify` | 8.2 | — (feature nova) | Hot-reload de scripts Luau: `src/hot_reload.rs`, watcher recursivo sobre `<mundo>/scripts/`, debounce 250 ms, erro de compilação mantém o chunk antigo. `VIBER_HOT_RELOAD=0` desliga. |
 | `bevy_kira_audio` | 0.27.1 (kira 0.12; era 0.26, depois rc.1) | `bevy_audio`/rodio como backend de playback | Buses tipados `MusicBus`/`SfxBus` (`crate::music`); `mixer_sync` empurra o `AudioMixerSettings` (save/menu/XML) para os canais — volumes respondem AO VIVO, mesmo em one-shots a meio. Crossfade `fade_step` preservado em linear (testes intactos); conversão `linear_to_db` só na fronteira. Jitter de pitch via `with_playback_rate`. Cachoeiras/água/chuva/BGM todos no bus SFX/Music. |
 | `serde_yaml` | 0.9 | parsing do `config.yaml` do jogo (`src/config.rs`) | Contrato de paths lido em runtime (roots/bgm/sfx/texturas/scripts/ui/save). Arquivada (dtolnay) mas congelada-estável e é o parser de referência; ~1 dep transitiva (`unsafe-libyaml`). Chaves desconhecidas avisam e não partem o parse. |
-| `bevy_ext_scene` | path `../bevy_extensions/crates/bevy_ext_scene` | — (contrato partilhado) | Componentes de cena tipados e o contrato de **primitivas** (`Shape`, `MaterialSpec`, `Preset`, parser de atributos e `PrimitivePart`). O parser do Viber usa estes tipos e deixa um fallback `StandardMaterial` + o marcador; o render procedural (`bevy_gradmesh`: lathe/sweep/extruded, presets, gradiente por vértices, trimesh) vive no crate **Vael** (`VaelPrimitivesPlugin`) e no preview do Jackdaw. A engine já **não** depende de `bevy_gradmesh`; o pin `=0.3.9` está no `bevy_ext_gradmesh`. |
+| `bevy_ext_scene` | path `../bevy_extensions/crates/bevy_ext_scene` | — (contrato partilhado) | Componentes de cena tipados e o contrato de **primitivas** (`Shape`, `MaterialSpec`, `Preset`, parser de atributos e `PrimitivePart`). O parser do Viber usa estes tipos e deixa um fallback `StandardMaterial` + o marcador; o render procedural (`bevy_gradmesh`: lathe/sweep/extruded, presets, gradiente por vértices, trimesh) vive no crate **Vael** (`VaelPrimitivesPlugin`) e no preview do Jackdaw. A engine já **não** depende de `bevy_gradmesh`; o pin `=0.3.12` está no `bevy_ext_gradmesh`. |
 | `dlss_wgpu` | 6.0.0 (via `bevy/dlss`, feature `dlss` do Viber) | — (feature nova) | DLSS Super Resolution nativo do Bevy 0.20 (Linux/Vulkan). **NÃO-default**: o build com `--features dlss` exige o SDK da NVIDIA (`DLSS_SDK` → clone de github.com/NVIDIA/DLSS tag v310.9.1; `VULKAN_SDK` com headers + libclang para o bindgen) e em runtime a `libnvidia-ngx-dlss.so.310.9.1` junto ao binário (rpath `$ORIGIN` no `.cargo/config.toml`). Gate em `src/dlss.rs` (`VIBER_DLSS` > config.yaml `dlss:` > auto). Pin `prettyplease` 0.2.37 RETIRADO (2026-10-18): o lock resolve `bindgen 0.73.2` + `prettyplease 0.3` sem âncora. |
 
 O `bevy_audio`/rodio do Bevy fica compilado (tirar a feature do `bevy` exige

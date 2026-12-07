@@ -23,5 +23,8 @@ jackdaw_extension = "0.20"
 jackdaw_api = "0.20"
 
 # Contrato de cena do crate de relva (specs refletidos). Sem `avian` no
-# editor: o painel edita componentes, não simula física.
-bevy_ext_grass = { path = "../../crates/bevy_ext_grass", default-features = false }
+# editor: o painel edita componentes, não simula física. A feature `fork` tem
+# de ficar LIGADA: é ela que dá aos specs os campos do fork de `bevy_grass`
+# (`vendor/bevy_grass`) que o jogo (features por omissão) também vê — sem ela
+# o schema do editor e a extensão discordavam em silêncio.
+bevy_ext_grass = { path = "../../crates/bevy_ext_grass", default-features = false, features = ["fork"] }

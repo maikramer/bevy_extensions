@@ -27,8 +27,8 @@ bevy_ext_elements = { path = "../../crates/bevy_ext_elements" }
 bevy_ext_flora = { path = "../../crates/bevy_ext_flora" }
 bevy_ext_postfx = { path = "../../crates/bevy_ext_postfx" }
 # Árvores reais no viewport (Bevy puro).
-bevy_flora = "0.47"
+bevy_flora = { version = "0.48", path = "../../vendor/bevy_flora" }
 # Primitivas procedurais do mundo: a MESMA conversão do jogo (shape, preset,
 # gradiente por vértices), para o viewport não mentir sobre o look final.
 bevy_ext_gradmesh = { path = "../../crates/bevy_ext_gradmesh" }
-bevy_gradmesh = "=0.3.9"
+bevy_gradmesh = "=0.3.12"

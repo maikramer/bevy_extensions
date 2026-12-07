@@ -12,6 +12,8 @@ members = [
     "crates/bevy_ext_gradmesh",
     "crates/bevy_ext_scene",
     "crates/bevy_ext_fence",
+    "crates/bevy_ext_footbridge",
+    "crates/bevy_ext_building",
     "crates/bevy_ext_postfx",
     "crates/bevy_ext_luau",
     "crates/bevy_ext_nav",
@@ -39,6 +41,10 @@ exclude = [
     "crates/bevy_voxel_terrain_jackdaw",
     "vendor/bevy_skeleton_modifiers",
     "vendor/rerecast",
+    "vendor/bevy_grass",
+    "vendor/bevy_flora",
+    "vendor/bevy_audionimbus",
+    "vendor/noetic",
 ]
 resolver = "3"
 
@@ -77,6 +83,8 @@ bevy_ext_flora = { version = "0.1.0", path = "crates/bevy_ext_flora" }
 bevy_ext_gradmesh = { version = "0.1.0", path = "crates/bevy_ext_gradmesh" }
 bevy_ext_scene = { version = "0.1.0", path = "crates/bevy_ext_scene" }
 bevy_ext_fence = { version = "0.1.0", path = "crates/bevy_ext_fence" }
+bevy_ext_footbridge = { version = "0.1.0", path = "crates/bevy_ext_footbridge" }
+bevy_ext_building = { version = "0.1.0", path = "crates/bevy_ext_building" }
 bevy_ext_physics = { version = "0.1.0", path = "crates/bevy_ext_physics" }
 bevy_ext_engine = { version = "0.1.0", path = "crates/bevy_ext_engine" }
 bevy_ext_puppet = { version = "0.1.0", path = "crates/bevy_ext_puppet" }
@@ -103,7 +111,7 @@ naga = { version = "30.0.1", features = ["wgsl-in"] }
 wesl = "0.6.0"
 
 anyhow = "1"
-base64 = "0.22"
+base64 = "0.23"
 jackdaw_bsn = "=0.20.2"
 jackdaw_prefab = "=0.20.2"
 roxmltree = "0.21"
@@ -122,3 +130,7 @@ transvoxel = "2"
 # raiz do Vael.
 [patch.crates-io]
 rerecast = { path = "vendor/rerecast" }
+# O `bevy_audionimbus` 0.2.1 não tira do passe de reflexos as fontes que saem do
+# orçamento, e o Steam Audio continua a contá-las até ao limite
+# (`vendor/bevy_audionimbus/VAEL_PATCH.md`). A mesma tabela está na raiz do Vael.
+bevy_audionimbus = { path = "vendor/bevy_audionimbus" }

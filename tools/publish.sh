@@ -38,17 +38,22 @@ if [[ "$mode" == "publish" ]]; then
 fi
 
 # O dry-run corre numa árvore com WIP (o commit é o gate do publish real).
+# O 2.º argumento são flags do cargo para esse crate (ex.: desligar uma
+# feature que só faz sentido dentro do workspace).
 publish() {
   local crate="$1"
+  local flags="${2:-}"
   if is_published "$crate"; then
     echo "== $crate $version: já está no índice =="
     return 0
   fi
   echo "== $crate $version =="
   if [[ "$mode" == "--dry-run" ]]; then
-    cargo publish --dry-run --locked --allow-dirty -p "$crate"
+    # shellcheck disable=SC2086
+    cargo publish --dry-run --locked --allow-dirty $flags -p "$crate"
   else
-    cargo publish --locked -p "$crate"
+    # shellcheck disable=SC2086
+    cargo publish --locked $flags -p "$crate"
   fi
 }
 
@@ -70,7 +75,9 @@ wait_for() {
 }
 
 publish bevy_ext_core
-publish bevy_ext_grass
+# Sem a feature `fork`: esses campos só existem no `vendor/bevy_grass`, e o
+# pacote publicado compila contra o registry.
+publish bevy_ext_grass "--no-default-features --features avian"
 publish bevy_ext_world
 publish bevy_ext_gltf
 publish bevy_voxel_terrain
