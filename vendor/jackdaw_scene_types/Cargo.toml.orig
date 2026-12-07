@@ -1,0 +1,45 @@
+[package]
+name = "jackdaw_scene_types"
+version.workspace = true
+rust-version.workspace = true
+edition = "2024"
+description = "Internal crate for the jackdaw editor"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jbuehler23/jackdaw"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "reflect_auto_register",
+    "std",
+    "serialize",
+    "bevy_color",
+    "bevy_log",
+] }
+jackdaw_geometry = { version = "0.20.2", path = "../jackdaw_geometry", default-features = false, features = [
+    "reflect",
+] }
+# Absolute authored paths are compared against the assets directory, which on
+# Windows may arrive with a verbatim prefix that no plain prefix test matches.
+dunce = "1.0.5"
+path-slash.workspace = true
+glam.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+rand.workspace = true
+meshopt = { workspace = true, optional = true }
+
+[features]
+default = ["render"]
+render = [
+    "bevy/bevy_pbr",
+    "bevy/bevy_render",
+    "bevy/bevy_image",
+    "bevy/bevy_asset",
+    "bevy/bevy_gltf",
+    "bevy/gltf_animation",
+    "dep:meshopt",
+    "jackdaw_geometry/render",
+]
+
+[lints]
+workspace = true

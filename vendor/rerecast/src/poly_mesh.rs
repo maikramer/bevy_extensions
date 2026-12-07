@@ -179,6 +179,7 @@ impl From<InternalPolygonNavmesh> for PolygonNavmesh {
             polygon_neighbors.extend_from_slice(neighbors);
         }
         value.vertices.truncate(value.nvertices as usize);
+        value.regions.truncate(value.npolys);
         value.areas.truncate(value.npolys);
         PolygonNavmesh {
             vertices: value.vertices,
@@ -200,9 +201,28 @@ impl From<InternalPolygonNavmesh> for PolygonNavmesh {
 impl ContourSet {
     /// Builds a polygon mesh from the provided contours.
     pub fn into_polygon_mesh(
-        self,
+        mut self,
         max_vertices_per_polygon: u16,
     ) -> Result<PolygonNavmesh, PolygonNavmeshError> {
+        self.contours.retain(|contour| {
+            // Skip null contours.
+            if contour.vertices.len() < 3 {
+                return false;
+            }
+            // An unmerged hole must not be triangulated as walkable space.
+            // In particular, a triangle bypasses the ear-clipping checks.
+            let is_hole_merged = crate::contours::signed_area_xz(&contour.vertices) < 0;
+
+            if !is_hole_merged {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    "Failed to merge hole (region {:?}, {} vertices), ignoring it",
+                    contour.region,
+                    contour.vertices.len()
+                );
+            }
+            is_hole_merged
+        });
         let mut mesh = InternalPolygonNavmesh {
             aabb: self.aabb,
             cell_size: self.cell_size,
@@ -218,10 +238,6 @@ impl ContourSet {
         let mut max_tris = 0;
         let mut max_verts_per_cont = 0;
         for contour in &self.contours {
-            // Skip null contours.
-            if contour.vertices.len() < 3 {
-                continue;
-            }
             max_vertices += contour.vertices.len();
             max_tris += contour.vertices.len() - 2;
             max_verts_per_cont = max_verts_per_cont.max(contour.vertices.len());
@@ -261,8 +277,7 @@ impl ContourSet {
                 indices[j] = j;
             }
 
-            // Jan: we treat an invalid triangulation as an error instead of a warning.
-            let ntris = triangulate(cont.vertices.len(), &cont.vertices, &mut indices, &mut tris)?;
+            let ntris = triangulate(cont.vertices.len(), &cont.vertices, &mut indices, &mut tris);
             // Add and merge vertices.
             for j in 0..cont.vertices.len() {
                 let (v, region) = &cont.vertices[j];
@@ -374,9 +389,12 @@ impl ContourSet {
             }
         }
 
-        // Remove edge vertices before truncating `mesh.polygons`: `remove_vertex`
-        // may leave more triangles than it removed when convexity checks reject
-        // a merge, growing `mesh.npolys` past the post-contour count.
+        // Don't truncate `polygons` to `npolys` here: removing a border vertex
+        // can leave more polygons than before (Recast allocates `maxTris`), and
+        // `remove_vertex` would index past the end. The final conversion
+        // (`From<InternalPolygonNavmesh>`) truncates it.
+
+        // Remove edge vertices.
         let mut i = 0;
         while i < mesh.nvertices as usize {
             if vflags[i] {
@@ -399,11 +417,11 @@ impl ContourSet {
             i += 1;
         }
         // Viber patch: ver `cull_overused_edges`.
-        let culled = mesh.cull_overused_edges();
+        let _culled = mesh.cull_overused_edges();
         #[cfg(feature = "tracing")]
-        if culled > 0 {
+        if _culled > 0 {
             tracing::debug!(
-                "rerecast: {culled} polígonos descartados (aresta com mais de dois donos)"
+                "rerecast: {_culled} polígonos descartados (aresta com mais de dois donos)"
             );
         }
         mesh.polygons.truncate(mesh.npolys * nvp * 2);
@@ -680,8 +698,7 @@ impl InternalPolygonNavmesh {
                     continue;
                 }
                 // Collect edges which does not touch the removed vertex.
-                for j in 0..nv {
-                    let k = prev(j, nv);
+                for (j, k) in (0..nv).map(|j| (j, (j + nv - 1) % nv)) {
                     if p[j] != rem && p[k] != rem {
                         let e = &mut edges[nedges];
                         e.polygon1 = p[k];
@@ -763,7 +780,7 @@ impl InternalPolygonNavmesh {
                     add = true;
                 }
                 if add {
-                    // The edge segment was added, remove it.
+                    // The edge segment was added, remove it
                     edges[i] = edges[nedges - 1].clone();
                     nedges -= 1;
                     match_ = true;
@@ -787,8 +804,7 @@ impl InternalPolygonNavmesh {
         }
 
         // Triangulate the hole.
-        // Jan: we treat errors here as a hard error instead of printing a warning.
-        let ntris = triangulate(nhole, &tverts, &mut thole, &mut tris)?;
+        let ntris = triangulate(nhole, &tverts, &mut thole, &mut tris);
 
         // Merge the hole triangles back to polygons.
         let mut polys = vec![0; (ntris + 1) * nvp];
@@ -949,8 +965,7 @@ impl InternalPolygonNavmesh {
             let nv = count_poly_verts(p, nvp);
 
             // Collect edges which touches the removed vertex.
-            for j in 0..nv {
-                let k = prev(j, nv);
+            for (j, k) in (0..nv).map(|j| (j, (j + nv - 1) % nv)) {
                 if !(p[j] == rem || p[k] == rem) {
                     continue;
                 }
@@ -1224,7 +1239,7 @@ fn triangulate(
     verts: &[(U16Vec3, u32)],
     indices: &mut [usize],
     tris: &mut [U16Vec3],
-) -> Result<usize, PolygonNavmeshError> {
+) -> usize {
     let mut ntris = 0;
 
     // The last bit of the index is used to indicate if the vertex can be removed.
@@ -1245,8 +1260,6 @@ fn triangulate(
                 let p2 = verts[indices[next(i1, n)] & INDEX_MASK].0;
 
                 let d = p2.as_ivec3() - p0.as_ivec3();
-                // Viber patch: `as u16` wrapped any diagonal longer than 255
-                // cells and made the ear picker choose arbitrary ears.
                 let len = d.xz().length_squared() as u32;
                 if min_len.is_none_or(|min| len < min) {
                     min_len = Some(len);
@@ -1271,8 +1284,6 @@ fn triangulate(
                     let p0 = verts[indices[i] & INDEX_MASK].0;
                     let p2 = verts[indices[next(i2, n)] & INDEX_MASK].0;
                     let d = p2.as_ivec3() - p0.as_ivec3();
-                    // Viber patch: `as u16` wrapped any diagonal longer than
-                    // 255 cells and made the ear picker choose arbitrary ears.
                     let len = d.xz().length_squared() as u32;
                     if min_len.is_none_or(|min| len < min) {
                         min_len = Some(len);
@@ -1283,20 +1294,11 @@ fn triangulate(
         }
 
         let Some(mini) = mini else {
-            // The contour is messed up. This sometimes happens
-            // if the contour simplification is too aggressive.
-            //
-            // Viber patch: Recast (C++) returns the triangles built so far
-            // (`return -ntris`) and `rcBuildPolyMesh` only logs a warning —
-            // one folded contour leaves a small hole in the navmesh. Upstream
-            // rerecast turns it into a hard error, which throws away the
-            // WHOLE navmesh for one bad contour (a 256 m tile in the Viber
-            // simple-rpg failed deterministically this way).
             #[cfg(feature = "tracing")]
             tracing::warn!(
-                "rerecast: bad triangulation ({n} contour vertices left) — keeping {ntris} triangles"
+                "The contour is messed up. This sometimes happens if the contour simplification is too aggressive. Kept {ntris} good triangles from {n}-vertex contour."
             );
-            return Ok(ntris);
+            return ntris;
         };
 
         let mut i = mini;
@@ -1337,7 +1339,7 @@ fn triangulate(
     tris[ntris].z = (indices[2] & INDEX_MASK) as u16;
     ntris += 1;
 
-    Ok(ntris)
+    ntris
 }
 
 const CAN_REMOVE: usize = 0x80000000;
@@ -1533,12 +1535,26 @@ fn is_diagonal_internal_or_external_loose(
     true
 }
 
-#[derive(Error, Debug)]
+/// Errors that can happen when building polygons out of navmesh contours.
+#[derive(Error, Debug, Eq, PartialEq)]
 pub enum PolygonNavmeshError {
+    /// A generated polygon would hold too many vertices
     #[error("Too many vertices: {actual} > {max}")]
-    TooManyVertices { actual: usize, max: usize },
+    TooManyVertices {
+        /// What we got
+        actual: usize,
+        /// The max
+        max: usize,
+    },
+    /// The total number of generated polygons would be too many
     #[error("Too many polygons: {actual} > {max}")]
-    TooManyPolygons { actual: usize, max: usize },
+    TooManyPolygons {
+        /// What we got
+        actual: usize,
+        /// The max
+        max: usize,
+    },
+    /// A miscellaneous error occured
     #[error(
         "Invalid contour. This sometimes happens if the contour simplification is too aggressive."
     )]

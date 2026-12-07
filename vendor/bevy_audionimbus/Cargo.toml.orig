@@ -1,0 +1,73 @@
+[package]
+name = "bevy_audionimbus"
+version = "0.2.1"
+edition = "2024"
+# Bevy 0.20 needs it.
+rust-version = "1.97.1"
+license = "MIT"
+description = "Steam Audio for Bevy through audionimbus: occlusion, transmission, air absorption, HRTF and reflections, played through bevy_audio, kira or Firewheel (bevy_seedling)"
+repository = "https://git.connected-rails.org/Connected-Rails/bevy_audionimbus"
+documentation = "https://docs.rs/bevy_audionimbus"
+readme = "README.md"
+keywords = ["bevy", "audio", "spatial-audio", "steam-audio", "hrtf"]
+categories = ["game-development", "multimedia::audio"]
+exclude = ["/.forgejo", "/.cargo", "/.config", "/rust-toolchain.toml", "/renovate.json5", "/release-plz.toml"]
+
+[features]
+default = ["bevy_audio"]
+# Play spatialised sounds through Bevy's own audio (`AudioPlayer`, rodio).
+bevy_audio = ["bevy/bevy_audio", "dep:rodio"]
+# A kira `Effect` that spatialises a mixer track.
+kira = ["dep:kira"]
+# A Firewheel audio node, for bevy_seedling and plain Firewheel graphs.
+firewheel = ["dep:firewheel-core"]
+# Let audionimbus download the Steam Audio library at build time (≈180 MB, cached).
+auto-install = ["audionimbus/auto-install"]
+
+[dependencies]
+# The runtime-typed API (`audionimbus::dynamic`): which simulations run is a plugin setting,
+# not a type parameter. The simulation threads are this crate's own (src/sim.rs).
+audionimbus = { version = "0.17", default-features = false, features = [
+    "dynamic",
+    "linking-dynamic",
+] }
+# Publishes simulation results to the audio thread without locks.
+arc-swap = "1"
+bevy = { version = "0.20", default-features = false, features = [
+    "std",
+    "bevy_asset",
+    "bevy_mesh",
+    "bevy_log",
+] }
+kira = { version = "0.12", default-features = false, optional = true }
+# Only the node traits; bevy_seedling (or the game) brings the rest of Firewheel.
+firewheel-core = { version = "0.15", default-features = false, features = ["std"], optional = true }
+# The rodio bevy_audio 0.20 is built on, for its decoder and resampler.
+rodio = { version = "0.22", default-features = false, optional = true }
+
+[dev-dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "std",
+    "bevy_asset",
+    "bevy_mesh",
+    "bevy_log",
+    "bevy_audio",
+    "vorbis",
+    "wav",
+    "multi_threaded",
+] }
+# A real graph for the node's tests, without an audio backend.
+firewheel = { version = "0.15", default-features = false, features = ["std"] }
+audioadapter-buffers = { version = "5", default-features = false, features = ["std"] }
+
+[[example]]
+name = "orbit"
+required-features = ["bevy_audio"]
+
+[[test]]
+name = "firewheel"
+required-features = ["firewheel"]
+
+[package.metadata.docs.rs]
+features = ["bevy_audio", "kira", "firewheel"]
+rustdoc-args = ["--cfg", "docsrs"]

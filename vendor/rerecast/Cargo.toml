@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "rerecast"
-version = "0.5.0"
+version = "0.5.1"
 authors = ["Jan Hohenheim <jan@hohenheim.ch>"]
 build = false
 autolib = false
@@ -67,7 +67,6 @@ std = [
     "slotmap/std",
     "bitflags/std",
     "tracing?/std",
-    "anyhow/std",
     "thiserror/std",
 ]
 tracing = ["dep:tracing"]
@@ -75,10 +74,6 @@ tracing = ["dep:tracing"]
 [lib]
 name = "rerecast"
 path = "src/lib.rs"
-
-[dependencies.anyhow]
-version = "1"
-default-features = false
 
 [dependencies.bevy_reflect]
 version = "0.20.1"

@@ -1,0 +1,84 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+# shared by every crate, so a release bumps one number
+[workspace.package]
+version = "0.0.5"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Heryk13/noetic"
+keywords = ["bevy", "gamedev", "ai", "behavior", "animals"]
+categories = ["game-development", "simulation"]
+
+# one version per crate for the whole workspace; the members allowed to use each one are
+# listed in Internal Design 2.2
+[workspace.dependencies]
+# seeded PRNG behind noetic_core::rng (NFR-01, Basic Design T-05)
+rand = { version = "0.10", default-features = false, features = ["alloc"] }
+rand_pcg = "0.10"
+# one value per enum variant, read by the variant (Needs)
+enum-map = "3.1"
+# 2D positions and headings; the minor version follows the pinned Bevy's bevy_math,
+# so noetic_core and Bevy share one Vec2 type
+glam = "0.33"
+# the .noetic.ron format (FMT-01); ron follows the pinned Bevy, so one ron in the tree
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+# the engine, pinned per Noetic release (NFR-06); every crate picks its own features
+# VAEL_PATCH (2026-11-29): the exact `=0.20.0` cannot resolve next to the Vael's
+# `bevy = "0.20.1"` (two Bevys in one tree); 0.20.0 → 0.20.1 is ten fix commits and
+# none touches an API the runtime uses. See VAEL_PATCH.md.
+bevy = { version = "0.20.1", default-features = false }
+# the JSON of the BRP methods of remote debug (IF-02)
+serde_json = "1"
+# the editor's HTTP client for remote debug (Internal Design 2.2, API-NET-001), plain HTTP
+# to a game on this machine, so no TLS
+ureq = { version = "3", default-features = false, features = ["json"] }
+# typed errors per area (Internal Design 9)
+thiserror = "2"
+# the native Save dialog of the editor (Internal Design 2 Workspace, API-IO-007)
+rfd = "0.18"
+
+[workspace.lints.rust]
+# Internal Design CS-02
+unsafe_code = "forbid"
+unused_qualifications = "warn"
+
+[workspace.lints.clippy]
+# systems receive their params via dependency injection, so many arguments is normal
+too_many_arguments = "allow"
+# queries naturally have complex types
+type_complexity = "allow"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+doc_markdown = "warn"
+manual_let_else = "warn"
+nonstandard_macro_braces = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+redundant_closure_for_method_calls = "warn"
+redundant_else = "warn"
+semicolon_if_nothing_returned = "warn"
+# CONTRIBUTING forbids mod.rs (a split module is `brain.rs` next to `brain/`), and this
+# lint makes the rule hold without review
+mod_module_files = "warn"
+
+# Internal Design 2.3: light optimization for our code, so dev builds run smoothly and
+# still compile fast
+[profile.dev]
+opt-level = 1
+
+# full optimization for dependencies, they rarely change so this cost is paid once
+[profile.dev.package."*"]
+opt-level = 3
+
+# slower to build, but a faster and smaller binary
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# tests and determinism checks, with debug assertions on (Internal Design EP-05)
+[profile.ci]
+inherits = "dev"
+debug-assertions = true

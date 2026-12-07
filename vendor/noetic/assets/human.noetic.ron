@@ -1,0 +1,155 @@
+// The built-in human (M11): the needs of an animal plus belonging, resources and
+// distress, its own activities, and the social layer: it knows those it has met, meets
+// strangers with caution, talks and trades with friends, and is shaken by killing.
+// Every value can be tuned in the editor.
+NoeticSpecies(
+    schema_version: 1,
+    species: "human",
+    color: "#C9A27E",
+    locomotion: Locomotion(kind: Ground, hop: false, speed: 1.4, flee_speed: 5.5),
+    group: Solitary,
+    shelter: Home,
+    routine: Diurnal,
+    senses: Senses(vision: 40.0, angle: 200.0, hearing: 30.0, smell: 5.0, night_vision: 0.3),
+    needs: NeedRates(hunger_per_h: 8.0, thirst_per_h: 10.0, fatigue_per_h: 6.0, fear_threshold: 70.0),
+    health: HealthSpec(max: 60.0, pain_resist: 0.4, heal_per_h: 2.0, limp_below: 0.3),
+    personality: PersonalityBase(
+        base:      { fear: 40, curiosity: 50, social: 65, appetite: 50, energy: 55, stubborn: 45, aggro: 25, resolve: 55 },
+        variation: { fear: 20, curiosity: 25, social: 20, appetite: 15, energy: 15, stubborn: 20, aggro: 20, resolve: 30 },
+    ),
+    quirks: [
+        "hums while it gathers",
+        "trusts too easily",
+        "keeps a tidy home",
+        "talks to the animals",
+    ],
+    // a sign at home marks the faction's territory and makes home feel safe
+    scent_marks: ScentMarks(
+        enabled: true,
+        kinds: [Sign],
+        meaning: [Safe, Territory],
+        every_min: 120.0,
+        lasts_h: 72.0,
+    ),
+    // children only eat, drink, sleep, cool off, talk and wander; ages in game hours
+    stages: [
+        LifeStage(name: "child", until_h: 4320.0, speed: 0.6, senses: 0.9, needs: 1.1,
+            activities: ["eat", "drink", "sleep", "cool", "talk", "wander"]),
+        LifeStage(name: "adult", until_h: 105120.0),
+        LifeStage(name: "old", speed: 0.7, senses: 0.8, needs: 0.9),
+    ],
+    // a faction that lasts two days takes up the first way of life that fits what its
+    // members lived through: hunger and lack (scarcity), kills per member (violence) and
+    // what they think of outsiders (openness); looked at again every day
+    social: SocialSpec(strangers_m: 15.0, fade_per_h: 0.2, resources_per_h: 6.0, company_per_h: 5.0,
+        settle_h: 48.0,
+        ways: [
+            Way(name: "cannibals", when: WayWhen(min_scarcity: 70.0, min_violence: 1.0),
+                outsiders: Attack, talks: false, eats_kills: true, shake: 0.0),
+            Way(name: "raiders", when: WayWhen(min_scarcity: 50.0, min_violence: 0.5),
+                outsiders: Attack, shake: 0.5),
+            Way(name: "savages", when: WayWhen(max_openness: -20.0),
+                outsiders: Attack, talks: false, shake: 0.7),
+            Way(name: "traders", when: WayWhen(min_openness: 30.0)),
+            Way(name: "neutrals"),
+        ],
+    ),
+    brain: Brain(
+        threat: ThreatBranch(
+            first: [("look", 100)],
+            reactions: {
+                "look":  ReactionNode(do: SniffAir,          next: [("shout", 30), ("flee", 35), ("hide", 20), ("face", 15)]),
+                "shout": ReactionNode(do: Alarm(Shout),      next: [("flee", 100)]),
+                "flee": ReactionNode(do: Flee(to: Shelter), next: []),
+                "hide": ReactionNode(do: Hide,              next: []),
+                "face": ReactionNode(do: Charge,            next: []),
+            },
+        ),
+        choose: ChooseSpec(
+            noise: 0.15,
+            options: ["eat", "drink", "sleep", "cool", "gather", "build", "trade", "guard", "talk", "confide", "teach", "share", "mark", "wander"],
+        ),
+    ),
+    activities: {
+        "eat": Activity(need: Hunger, curve: Accelerating, weight: 1.0, steps: [
+            Step(do: GoTo(Food), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Eat,        secs: (3.0, 6.0),   anim: "eat"),
+        ]),
+        "drink": Activity(need: Thirst, curve: Accelerating, weight: 1.0, steps: [
+            Step(do: GoTo(Water), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Drink,       secs: (2.0, 4.0),   anim: "drink"),
+        ]),
+        "sleep": Activity(need: Fatigue, curve: Accelerating, weight: 0.9, steps: [
+            Step(do: GoTo(Shelter), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Rest,          secs: (10.0, 20.0), anim: "sleep"),
+        ]),
+        "cool": Activity(need: Heat, curve: Linear, weight: 0.6, steps: [
+            Step(do: GoTo(Water), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Wallow,      secs: (4.0, 8.0),   anim: "wade"),
+        ]),
+        "gather": Activity(need: Resources, curve: Accelerating, weight: 0.9, steps: [
+            Step(do: GoTo(Food),  secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Gather,      secs: (4.0, 8.0),   anim: "gather"),
+            Step(do: GoTo(Perch), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Gather,      secs: (4.0, 8.0),   anim: "gather"),
+        ]),
+        "build": Activity(need: Resources, curve: Linear, weight: 0.5, steps: [
+            Step(do: GoTo(Shelter), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Build,         secs: (6.0, 12.0),  anim: "build"),
+        ]),
+        "trade": Activity(need: Resources, curve: Linear, weight: 0.6, steps: [
+            Step(do: GoTo(Friend), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Trade,        secs: (2.0, 4.0),   anim: "trade"),
+        ]),
+        "guard": Activity(need: Safety, curve: Linear, weight: 0.5, steps: [
+            Step(do: GoTo(Shelter), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Guard,         secs: (6.0, 12.0),  anim: "guard"),
+        ]),
+        "talk": Activity(need: Company, curve: Accelerating, weight: 0.8, steps: [
+            Step(do: GoTo(Friend), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Talk,         secs: (3.0, 6.0),   anim: "talk"),
+        ]),
+        "confide": Activity(need: Distress, curve: Accelerating, weight: 1.0, steps: [
+            Step(do: GoTo(Friend), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Talk,         secs: (4.0, 8.0),   anim: "talk"),
+        ]),
+        "teach": Activity(need: Company, curve: Linear, weight: 0.3, steps: [
+            Step(do: GoTo(Friend), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Teach,        secs: (4.0, 8.0),   anim: "teach"),
+        ]),
+        "share": Activity(need: Company, curve: Linear, weight: 0.3, steps: [
+            Step(do: GoTo(Friend), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Share,        secs: (2.0, 4.0),   anim: "give"),
+        ]),
+        "mark": Activity(need: Mark, curve: Step, weight: 0.4, steps: [
+            Step(do: GoTo(MarkSpot), secs: (10.0, 20.0), anim: "walk"),
+            Step(do: Mark,           secs: (2.0, 4.0),   anim: "mark"),
+        ]),
+        "wander": Activity(need: Curiosity, curve: Linear, weight: 0.35, steps: [
+            Step(do: Wander, secs: (4.0, 10.0), anim: "walk"),
+            Step(do: Watch,  secs: (1.0, 3.0),  anim: "look"),
+        ]),
+        "fight": Activity(need: Fight, curve: Accelerating, weight: 0.4, steps: [
+            Step(do: GoTo(Rival), secs: (5.0, 10.0), anim: "run"),
+            Step(do: Fight,       secs: (1.5, 3.0),  anim: "fight"),
+        ]),
+    },
+    animation_clips: {
+        "walk": "Human_Walk",
+        "run": "Human_Run",
+        "eat": "Human_Eat",
+        "drink": "Human_Drink",
+        "sleep": "Human_Sleep",
+        "wade": "Human_Wade",
+        "gather": "Human_Gather",
+        "build": "Human_Build",
+        "trade": "Human_Trade",
+        "guard": "Human_Guard",
+        "talk": "Human_Talk",
+        "teach": "Human_Teach",
+        "give": "Human_Give",
+        "mark": "Human_Mark",
+        "look": "Human_Look",
+        "fight": "Human_Fight",
+    },
+)

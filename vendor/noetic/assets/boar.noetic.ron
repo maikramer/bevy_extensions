@@ -1,0 +1,92 @@
+// The built-in boar, from the prototype (v21): a band that follows its leader, roots for
+// food, wallows in mud on hot days, fights its own kind and, when threatened, sniffs the
+// air and then charges or flees. Every value can be tuned in the editor.
+NoeticSpecies(
+    schema_version: 1,
+    species: "boar",
+    color: "#8A705A",
+    locomotion: Locomotion(kind: Ground, hop: false, speed: 1.8, flee_speed: 10.0),
+    group: Group(leader: true),
+    shelter: Bush,
+    routine: Nocturnal,
+    // the prototype smells 120 m, past the 100 m the editor allows for any sense
+    senses: Senses(vision: 20.0, angle: 300.0, hearing: 50.0, smell: 100.0, night_vision: 0.7),
+    needs: NeedRates(hunger_per_h: 28.0, thirst_per_h: 20.0, fatigue_per_h: 10.0, fear_threshold: 70.0),
+    health: HealthSpec(max: 160.0, pain_resist: 0.8, heal_per_h: 8.0, limp_below: 0.25),
+    personality: PersonalityBase(
+        base:      { fear: 35, curiosity: 50, social: 60, appetite: 75, energy: 60, stubborn: 70, aggro: 55 },
+        variation: { fear: 15, curiosity: 20, social: 15, appetite: 15, energy: 15, stubborn: 15, aggro: 20 },
+    ),
+    quirks: [
+        "roots in circles",
+        "grunts to itself",
+        "always rubs the same tree",
+        "slow to flee",
+    ],
+    scent_marks: ScentMarks(
+        enabled: true,
+        kinds: [Body, Urine],
+        meaning: [Territory],
+        every_min: 60.0,
+        lasts_h: 48.0,
+    ),
+    // young animals do not fight or mark; ages in game hours (a day is 24)
+    stages: [
+        LifeStage(name: "young", until_h: 1440.0, speed: 0.7, senses: 0.8, needs: 1.2,
+            activities: ["root", "drink", "wallow", "rest", "wander"]),
+        LifeStage(name: "adult", until_h: 70080.0),
+        LifeStage(name: "old", speed: 0.8, senses: 0.8, needs: 0.9),
+    ],
+    brain: Brain(
+        threat: ThreatBranch(
+            first: [("sniff", 100)],
+            reactions: {
+                "sniff":  ReactionNode(do: SniffAir,          next: [("charge", 50), ("flee", 50)]),
+                "charge": ReactionNode(do: Charge,            next: []),
+                "flee":   ReactionNode(do: Flee(to: Shelter), next: []),
+            },
+        ),
+        choose: ChooseSpec(
+            noise: 0.15,
+            options: ["root", "drink", "wallow", "rest", "mark", "fight", "wander"],
+        ),
+    ),
+    activities: {
+        "root": Activity(need: Hunger, curve: Accelerating, weight: 1.0, steps: [
+            Step(do: GoTo(Food), secs: (15.0, 30.0), anim: "trot"),
+            Step(do: Eat,        secs: (2.0, 4.0),   anim: "root"),
+            Step(do: Sniff,      secs: (0.8, 1.6),   anim: "sniff"),
+            Step(do: Eat,        secs: (2.0, 4.0),   anim: "root"),
+        ]),
+        "drink": Activity(need: Thirst, curve: Accelerating, weight: 1.0, steps: [
+            Step(do: GoTo(Water), secs: (15.0, 30.0), anim: "trot"),
+            Step(do: Drink,       secs: (2.0, 4.0),   anim: "drink"),
+        ]),
+        "wallow": Activity(need: Heat, curve: Accelerating, weight: 0.9, steps: [
+            Step(do: GoTo(Mud), secs: (15.0, 30.0), anim: "trot"),
+            Step(do: Wallow,    secs: (4.0, 8.0),   anim: "wallow"),
+            Step(do: Rub,       secs: (1.5, 3.0),   anim: "rub"),
+        ]),
+        "rest": Activity(need: Fatigue, curve: Accelerating, weight: 0.9, steps: [
+            Step(do: GoTo(Shelter), secs: (15.0, 30.0), anim: "trot"),
+            Step(do: Rest,          secs: (8.0, 16.0),  anim: "rest"),
+        ]),
+        "mark": Activity(need: Mark, curve: Step, weight: 0.6, steps: [
+            Step(do: GoTo(MarkSpot), secs: (15.0, 30.0), anim: "trot"),
+            Step(do: Mark,           secs: (1.5, 3.0),   anim: "mark"),
+        ]),
+        "fight": Activity(need: Fight, curve: Accelerating, weight: 0.8, steps: [
+            Step(do: GoTo(Rival), secs: (5.0, 10.0), anim: "trot"),
+            Step(do: Fight,       secs: (1.5, 3.0),  anim: "fight"),
+        ]),
+        "wander": Activity(need: Curiosity, curve: Linear, weight: 0.35, steps: [
+            Step(do: Wander, secs: (4.0, 10.0), anim: "trot"),
+            Step(do: Sniff,  secs: (0.8, 1.6),  anim: "sniff"),
+        ]),
+    },
+    animation_clips: {
+        "trot": "Boar_Trot",
+        "root": "Boar_Root",
+        "wallow": "Boar_Wallow",
+    },
+)

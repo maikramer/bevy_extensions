@@ -1,0 +1,5 @@
+/target
+.~lock.*
+# the editor's project file, saved where it runs (FMT-02)
+*.noetic-project.ron
+*.noetic-project.ron.part

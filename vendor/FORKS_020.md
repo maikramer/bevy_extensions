@@ -1,4 +1,71 @@
-# vendor/ — patch do rerecast (Bevy 0.20)
+# Forks vendorizados (Bevy 0.20)
+
+**Adição 2026-11-29 — `noetic/`**: cópia do repositório upstream
+[`Heryk13/noetic`](https://github.com/Heryk13/noetic) (0.0.5, MIT/Apache) no
+commit [`5d473f9`](https://github.com/Heryk13/noetic/commit/5d473f9070b03a3af351ed74978f5963ac44a4b7),
+ligada por **path-dep** do Vael (`noetic = { path = … }`; não é
+`[patch.crates-io]`). Runtime de cérebros de animais para a vida selvagem do
+Vael (`Vael/src/fauna/wildlife/`): necessidades, sentidos, fuga, manadas,
+território — só pensa, o jogo move o corpo. Única alteração de conteúdo: o pin
+`bevy = "=0.20.0"` → `"0.20.1"` (o exacto não resolve ao lado do Vael). Tem
+workspace próprio, suíte própria (núcleo 119 + runtime 3 a 2026-11-29) e o
+que ficou de fora da cópia em [`noetic/VAEL_PATCH.md`](noetic/VAEL_PATCH.md).
+Des-vendor quando o upstream admitir `bevy ^0.20.1`.
+
+- `bevy_flora` **0.48.0**, commit publicado [`c696c5e7`](https://github.com/bevy-coven/bevy_flora/commit/c696c5e73c801d11ef2c22de93cbaba9a2984b5a).
+  O teste de costuras das malhas segue o [upstream `0e51f9b3`](https://github.com/bevy-coven/bevy_flora/commit/0e51f9b3d11a53e0941b1e1931db1194c3526101).
+  A transição gradual de `TreeCondition` convive com a neve por copa e os
+  grupos de pinhas do Vael. O `MeshTag` usa 7 bits para o visual do pool,
+  11 para a condição e 14 para a copa. A neve tem 62 intervalos e o valor
+  reservado zero indica que vale a neve global.
+- `bevy_grass` **0.20.6** inclui as mudanças em `src/` e os testes de
+  propriedades do upstream até [`b0215ad9`](https://github.com/GEMI/bevy-grass/commit/b0215ad9f808481839150e156a59c00fbac3480e).
+- `avian3d` **0.8.0** incorpora as duas mudanças de runtime do upstream
+  até [`85e38751`](https://github.com/avianphysics/avian/commit/85e38751db4028363d02c683a8905da41f4edbaf).
+- `rerecast` **0.5.1** mantém os patches de robustez usados pelo Vael.
+  `bevy_rerecast_core` 0.6.1 requer `rerecast ^0.5`. Consulte
+  [VIBER_PATCH.md](rerecast/VIBER_PATCH.md) para os deltas desta linha.
+
+**Adição 2026-11-29 — `bevy_audionimbus/`**: cópia do crate publicado
+(`bevy_audionimbus` 0.2.1) com o fix do orçamento de reflexos, ligada por
+`[patch.crates-io]` no `Cargo.toml` do Vael **e** no da engine (é o
+`bevy_ext_audio` que o usa). A thread de reflexões só passava inputs às fontes
+escolhidas, e o Steam Audio só desliga uma fonte quando recebe inputs: as que
+saíssem do orçamento ficavam no passe, contadas contra o máximo («Simulating
+reflections for N sources, which is more than the max (8)» a cada frame) e
+roubando o lugar às mais próximas. Detalhe, testes e como correr em
+[`bevy_audionimbus/VAEL_PATCH.md`](bevy_audionimbus/VAEL_PATCH.md). Des-vendor
+quando o upstream fizer o mesmo.
+
+**Adição 2026-11-25 — `bevy_lights/`, `jackdaw_runtime/`, `jackdaw_scene_types/`**:
+cópias dos crates publicados (`bevy_lights` 0.5.0, `jackdaw_*` 0.20.2) com
+patches de performance, ligadas por `[patch.crates-io]` no `Cargo.toml` do
+Vael. O fogo do `bevy_lights` lê o tempo de `globals.time` em vez de escrever
+os materiais partilhados por frame (re-extraía ~240 malhas/frame); o
+`y_sort`/`snap_cameras` do Jackdaw saem logo sem `YSort`/`PixelCanvas` e o
+`promote_material_texture_formats` só olha para os materiais que mudaram.
+Detalhe e medições em cada `VAEL_PATCH.md` e em `Vael/docs/PERF_BASELINE.md`
+(*Varrimento do mapa e trabalho por frame*). Des-vendor quando o upstream
+fizer o mesmo.
+
+**Adição 2026-11-24 — `bevy_grass/`**: fork de longa duração do upstream
+`GEMI/bevy-grass` tag **`v0.20.6`** (rev `6e93deb8`, a mesma revisão do
+pacote do crates.io que o `bevy_ext_grass` pinava). Ao contrário dos outros
+entries deste ficheiro, não é um port nem um fix a re-aplicar: é onde vivem
+as melhorias de **performance, densidade e variedade** (trigo, flores, outros
+capins, comprimento) que o upstream declara fora de alcance
+(`docs/roadmap.md`, *Non-goals*). Ligado por **path-dep**
+(`{ version = "=0.20.6", path }`), não por `[patch.crates-io]`: a extensão
+`bevy_ext_grass_jackdaw` compila num shim com workspace próprio, onde um
+patch da raiz não se aplica. Tem workspace próprio, suíte própria (251 + 39
+doctests + 27 GPU + 3 do bench a 2026-11-24) e o que ficou de fora da tag em
+[`bevy_grass/VAEL_PATCH.md`](bevy_grass/VAEL_PATCH.md). Sem des-vendor
+previsto. Melhorias dentro dele até 2026-11-24: **comprimento**
+(`height_bias`, `height_patches`/`height_patch_size`), **cabeças**
+(`head_shape`, `heart_color`, `heart`, `head_bulge`; flag `GRASS_HEAD`) e o
+grupo de presets `GrassStyle::VAEL` (`FLOWERING_MEADOW`, `WHEAT_FIELD`,
+`PASTURE`).
+Chegam ao `.bsn` pela feature `fork` do `bevy_ext_grass`.
 
 **Adição 2026-11-15 — `bevy_skeleton_modifiers/`**: fork do upstream
 `jmwmulle/bevy_skeleton_modifiers` tag `v0.1.1` (rev `9d2175e`, 2026-10-09),

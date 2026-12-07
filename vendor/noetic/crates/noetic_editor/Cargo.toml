@@ -1,0 +1,37 @@
+[package]
+name = "noetic_editor"
+description = "Editor for Noetic: build, test and debug animal behavior in a 2D world, then export it to .noetic.ron."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+# ships as a binary per OS on GitHub Releases, which create-bevy-starter downloads into a
+# game's tools/ folder at the game's noetic version; never from crates.io
+publish = false
+
+[dependencies]
+# ui brings the window, rendering, picking and the headless widgets; 2d the world map;
+# system_clipboard the copy and paste of a species (API-IO-006)
+bevy = { workspace = true, features = ["ui", "bevy_feathers", "2d", "system_clipboard"] }
+noetic = { path = "../noetic", version = "0.0.5" }
+# typed errors per area (Internal Design 9): a refused connection, a graph that does not
+# compile
+thiserror.workspace = true
+# the native Save dialog of an exported species (API-IO-007)
+rfd.workspace = true
+# the project file (FMT-02), in the same RON as the species files
+ron.workspace = true
+serde.workspace = true
+# the BRP client of remote debug (API-NET-001), polling a game built with noetic's debug
+# feature
+ureq.workspace = true
+
+[features]
+# tools for working on the editor (a screenshot of the window)
+dev = []
+
+[lints]
+workspace = true

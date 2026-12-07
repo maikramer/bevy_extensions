@@ -1,9 +1,12 @@
-# rerecast 0.5.0 — patch do Viber
+# rerecast 0.5.1 — patch do Vael
 
-Cópia de `rerecast` 0.5.0 (crates.io, 2026-10-26, MIT OR Apache-2.0) ligada por
-`[patch.crates-io]` no `Viber/Cargo.toml`. Só `src/contours.rs`, `src/poly_mesh.rs` e
-`src/detail_mesh.rs` diferem do original; cada alteração está marcada com
-`Viber patch:`.
+A base é o [`rerecast` 0.5.1](https://github.com/janhohenheim/rerecast/commit/8848fab673dd8ff79734ebbe7d95a80865bcdb99),
+ligada por `[patch.crates-io]` no Vael e no `bevy_extensions`. O upstream
+0.5.1 incorporou a recuperação de triangulações parciais e os comprimentos
+das diagonais em `u32` (itens 1 e 2 abaixo). Ele também corrigiu parte do
+item 5, incluindo o percurso cíclico de arestas e a remoção no índice zero.
+Os demais deltas foram reaplicados a `src/contours/mod.rs`,
+`src/poly_mesh.rs` e `src/detail_mesh.rs`.
 
 1. **Triangulação falhada já não aborta a navmesh.** O Recast C++ devolve os
    triângulos feitos até ali (`return -ntris`) e o `rcBuildPolyMesh` só loga um
@@ -17,11 +20,6 @@ Cópia de `rerecast` 0.5.0 (crates.io, 2026-10-26, MIT OR Apache-2.0) ligada por
    `as u16`: qualquer diagonal com mais de 255 células dava a volta e o ear
    clipping escolhia orelhas arbitrárias (triângulos compridos e finos). Com
    tiles de 256 m e células de ~0,5–1 m, isto é o caso normal, não a exceção.
-
-Verificado a 2026-11-11: o upstream **0.5.0** (a versão publicada depois do
-Bevy 0.20) continua com `as u16` e com o `Err(InvalidContour)` — nenhum dos
-dois fixes entrou. Remover quando o upstream aceitar o equivalente (e apagar a
-entrada `[patch.crates-io]`).
 
 Deltas de vendor em relação ao crate publicado:
 

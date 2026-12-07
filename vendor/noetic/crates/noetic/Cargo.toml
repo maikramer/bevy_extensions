@@ -1,0 +1,42 @@
+[package]
+name = "noetic"
+description = "Game animals that feel alive, for Bevy: the plugin, components, .noetic.ron loading and animation events. Re-exports noetic_core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+noetic_core = { path = "../noetic_core", version = "0.0.5" }
+bevy = { workspace = true, features = ["std", "bevy_asset", "bevy_log"] }
+thiserror.workspace = true
+# the remote debug answers (API-RT-007), shared with the editor that reads them
+serde.workspace = true
+# the JSON values BRP methods take and return, only with the debug feature
+serde_json = { workspace = true, optional = true }
+
+[features]
+# remote debug (FR-605, IF-02): the game answers the editor's BRP requests on
+# 127.0.0.1:15702; never in a release build of the game (SEC-01). bevy_remote brings
+# bevy_render along, which is named so its render world can be made read-only too
+debug = ["bevy/bevy_remote", "bevy/bevy_render", "dep:serde_json"]
+
+[dev-dependencies]
+# the examples open a window and draw
+bevy = { workspace = true, features = ["default"] }
+
+# the examples live at the root of the workspace (Internal Design 2.1)
+[[example]]
+name = "rabbit_in_game"
+path = "../../examples/rabbit_in_game.rs"
+
+# integration tests live at the root of the workspace too (TST-04)
+[[test]]
+name = "rabbit_in_game"
+path = "../../tests/rabbit_in_game.rs"
+
+[lints]
+workspace = true
