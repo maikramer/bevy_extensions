@@ -201,6 +201,8 @@ pub(crate) fn build(app: &mut App) {
             MaterialPlugin::<ImpostorBakeMaterial>::default(),
         ))
         .insert_resource(ImpostorSupport);
+        app.sub_app_mut(RenderApp)
+            .add_systems(bevy::render::ExtractSchedule, bake::check_bake_targets);
     } else {
         add_asset_types(app);
     }

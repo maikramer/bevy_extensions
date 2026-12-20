@@ -13,6 +13,7 @@
 
 use std::collections::HashSet;
 use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bevy::asset::{AssetId, Assets, Handle};
 use bevy::camera::visibility::RenderLayers;
@@ -89,6 +90,7 @@ struct Job {
     frame: ImpostorFrame,
     /// What the cameras draw into.
     target: Handle<Image>,
+    target_ready: AtomicBool,
     tile_pixels: u32,
     /// The scene's entities.
     scene: Vec<Entity>,
@@ -169,6 +171,7 @@ pub(crate) fn start_impostor_bakes(
                 variant: index,
                 frame,
                 target,
+                target_ready: AtomicBool::new(false),
                 tile_pixels,
                 scene,
                 frames: 0,
@@ -266,6 +269,19 @@ fn spawn_scene(
     scene
 }
 
+/// Upload budgets can defer the atlas beyond SETTLE_FRAMES. Bevy skips a
+/// screenshot of an absent GPU image without ever sending ScreenshotCaptured.
+/// Check the previous render frame during extraction before requesting it.
+pub(super) fn check_bake_targets(
+    bakes: bevy::render::Extract<Res<ImpostorBakes>>,
+    images: Res<bevy::render::render_asset::RenderAssets<bevy::render::texture::GpuImage>>,
+) {
+    for job in &bakes.jobs {
+        job.target_ready
+            .store(images.get(job.target.id()).is_some(), Ordering::Relaxed);
+    }
+}
+
 /// Capture the scenes that have rendered for a few frames.
 pub(crate) fn drive_impostor_bakes(
     mut commands: Commands,
@@ -280,7 +296,7 @@ pub(crate) fn drive_impostor_bakes(
             gone.push(index);
             continue;
         }
-        if job.capture.is_none() {
+        if job.capture.is_none() && job.target_ready.load(Ordering::Relaxed) {
             job.frames += 1;
             if job.frames >= SETTLE_FRAMES {
                 let shot = BakeShot {
