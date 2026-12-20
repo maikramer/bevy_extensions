@@ -208,6 +208,15 @@ pub fn leaf_points_for_node(
     let clump = clump_of(skeleton, i);
     for p in &mut points[first..] {
         p.clump = clump;
+        // A row of parallel radial cards disappears when seen along the twig.
+        // Fan their normals about the branch, keeping the stem anchored. The
+        // slot draw is stable across growth, pruning and all levels of detail.
+        if !p.strand && foliage.orientation == LeafOrientation::RadialOutward {
+            let spread = foliage.rotation_variation * 0.95;
+            let side = Vec3::Y.cross(p.direction);
+            p.direction = (p.direction + spread * (side * p.hue + Vec3::Y * p.tint))
+                .normalize_or(p.direction);
+        }
     }
 
     if leaf_scale < 1.0 {
@@ -670,7 +679,15 @@ fn build_foliage(points: &[LeafPoint], foliage: &FoliageParams, style: RenderSty
             }
         }
         let factor = 1.0 + point.tint * variation;
-        let colour = leaf_colour(point.tint, point.hue, variation, hue_span);
+        // Share a warm or cool wash across one bough. Keep the original draws
+        // for fruit, scan selection and seasonal timing.
+        let wash = SeededRng::from_parts(0x5041_494e, point.clump).range(-1.0, 1.0);
+        let colour = leaf_colour(
+            0.48 * point.tint + 0.52 * wash,
+            0.36 * point.hue + 0.64 * wash,
+            variation,
+            hue_span,
+        );
         leaves.colors.resize(leaves.positions.len(), colour);
         if matches!(crown, Crown::Cards) {
             bake_leaf_inputs(leaves, point, first, rigid);
@@ -1043,21 +1060,21 @@ fn fir_spray(mesh: &mut MeshData, point: &LeafPoint, coarse: bool) {
     }
 }
 
-/// Six thin radiating quads.
+/// Six tapered sprays spiralling around the twig. The shorter outer needles
+/// spread wider, the longer ones sweep forward. Stay inside the unit leaf
+/// radius used when fitting the coarser meshes.
 fn needle_cluster(mesh: &mut MeshData, point: &LeafPoint) {
-    let length = point.size;
-    let width = point.size * 0.1;
-    let (_, _, forward) = build_basis(point.direction, point.rotation);
+    let axis = point.direction.normalize_or(Vec3::Y);
+    let (right, up, _) = build_basis(axis, point.rotation);
     for i in 0..6 {
-        let angle = (i as f32 / 6.0) * TAU + point.rotation;
-        let needle_dir = Vec3::new(angle.cos(), 0.3, angle.sin()).normalize();
-        let needle_right = forward.cross(needle_dir).normalize_or_zero();
-        add_double_sided_quad(
-            mesh,
-            point.position + needle_dir * length * 0.5,
-            needle_right * width,
-            needle_dir * length * 0.5,
-        );
+        let (s, c) = (i as f32 * GOLDEN_ANGLE).sin_cos();
+        let radial = right * c + up * s;
+        let t = i as f32 / 5.0;
+        let reach = 0.24 + 1.25 * t + 0.22 * point.hue;
+        let length = point.size * (0.76 + 0.23 * t);
+        let dir = (radial + axis * reach + Vec3::Y * 0.15).normalize_or(axis);
+        let width = axis.cross(dir).normalize_or(right) * (point.size * 0.18);
+        add_needle(mesh, point.position, dir * length, width);
     }
 }
 
@@ -1078,14 +1095,13 @@ fn is_upper(n: Vec3) -> bool {
     [n.y, n.x, n.z].into_iter().find(|c| c.abs() > 1e-4).is_none_or(|c| c > 0.0)
 }
 
-/// Quad spanned by `half_right`/`half_up` around `center`, emitted twice with
-/// opposite windings; each side's normal is derived from its winding.
-fn add_double_sided_quad(mesh: &mut MeshData, center: Vec3, half_right: Vec3, half_up: Vec3) {
-    let v0 = center - half_right - half_up;
-    let v1 = center + half_right - half_up;
-    let v2 = center + half_right + half_up;
-    let v3 = center - half_right + half_up;
-    let normal = half_right.cross(half_up).normalize_or_zero();
+/// Both sides of one taper, with a broad base and a narrow cut tip.
+fn add_needle(mesh: &mut MeshData, base: Vec3, span: Vec3, width: Vec3) {
+    let v0 = base - width;
+    let v1 = base + width;
+    let v2 = base + span + width * 0.20;
+    let v3 = base + span - width * 0.20;
+    let normal = width.cross(span).normalize_or_zero();
     let uvs = [
         Vec2::new(0.0, 0.0),
         Vec2::new(1.0, 0.0),
@@ -1465,6 +1481,24 @@ mod tests {
         assert_eq!(count(LeafStyle::ClusterSphere), 24);
         assert_eq!(count(LeafStyle::StarBurst), 54);
         assert_eq!(count(LeafStyle::NeedleCluster), 48);
+    }
+
+    #[test]
+    fn needles_taper_along_the_twig_and_fit_the_lod_radius() {
+        for direction in [Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::new(0.6, -0.8, 0.0)] {
+            let p = LeafPoint { direction, ..tilted_leaf() };
+            let mut mesh = MeshData::default();
+            needle_cluster(&mut mesh, &p);
+            assert_eq!(mesh.indices.len(), 6 * 4 * 3);
+            for spray in mesh.positions.chunks_exact(8) {
+                let base = (spray[0] + spray[1]) * 0.5;
+                let tip = (spray[2] + spray[3]) * 0.5;
+                assert!(base.distance(p.position) < 1e-5);
+                assert!((tip - base).dot(direction) > 0.0);
+                assert!(spray[2].distance(spray[3]) < spray[0].distance(spray[1]));
+                assert!(spray.iter().all(|v| v.distance(base) <= p.size));
+            }
+        }
     }
 
     #[test]

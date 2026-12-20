@@ -10,7 +10,7 @@ use bevy::render::storage::ShaderBuffer;
 use super::material::{GrowthMaterial, growth_material};
 use super::mesh::build_growth_data;
 use super::state::GrowthState;
-use super::{GpuGrowth, GpuGrowthSupport, GrowthMaterialAdded, grows_on_gpu};
+use super::{DisableGpuGrowth, GpuGrowth, GpuGrowthSupport, GrowthMaterialAdded, grows_on_gpu};
 use crate::background::{BuildInBackground, PendingBuild};
 use crate::felling::Felled;
 use crate::params::TreeParams;
@@ -38,6 +38,7 @@ pub(crate) struct GrowthPaint {
 pub(crate) fn detect_gpu_growth_support(
     device: Option<Res<RenderDevice>>,
     material: Option<Res<GrowthMaterialAdded>>,
+    disabled: Option<Res<DisableGpuGrowth>>,
     mut support: ResMut<GpuGrowthSupport>,
     mut checked: Local<bool>,
 ) {
@@ -51,7 +52,8 @@ pub(crate) fn detect_gpu_growth_support(
         bevy::log::warn!(
             "this device has no storage buffers in the vertex stage (WebGL2?); trees with `GpuGrowth` grow on the CPU instead"
         );
-    } else if material.is_none() {
+    } else if material.is_none() && disabled.is_none() {
+        // With `DisableGpuGrowth` the missing material was asked for, not a plugin-order mistake.
         bevy::log::warn!(
             "`FloraPlugin` was added before the renderer's plugins, so `GpuGrowth` is off; add it after `DefaultPlugins`"
         );

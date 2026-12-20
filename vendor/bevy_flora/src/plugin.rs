@@ -54,8 +54,8 @@ use crate::shape::TreeShape;
 use crate::lod::{LodDistances, LodSettings, TreeLod, coarse_levels};
 use crate::pool::{
     LodBand, LodScale, PendingPools, TreePool, ZoomScale, banded, fill_pooled_shapes, finish_background_pools,
-    follow_orthographic_zoom, recolor_pools, scale_lod_bands, spawn_pooled_trees, sync_pooled_looks,
-    sync_shadow_casting,
+    follow_orthographic_zoom, recolor_pools, scale_lod_bands, spawn_pooled_trees, stream_pooled_lods,
+    sync_pooled_looks, sync_shadow_casting,
 };
 use crate::recolor::{RecolorTree, TreeColors, recolor_trees};
 use crate::shading::{
@@ -314,6 +314,7 @@ impl bevy::app::Plugin for FloraPlugin {
                         .chain()
                         .run_if(resource_exists::<ImpostorSupport>),
                     spawn_pooled_trees.run_if(flora_decided),
+                    stream_pooled_lods.run_if(flora_decided),
                     crate::deadfall::spawn_pooled_deadfall.run_if(flora_decided),
                     crate::deadfall::buck_pooled_deadfall,
                     fill_pooled_shapes,
@@ -764,6 +765,9 @@ pub(crate) fn build_in_batches<J: Send, R: Send + 'static>(
 
 /// Give a wood or leaf child the material `paint` holds for it.
 pub(crate) fn paint_child(child: &mut EntityCommands, paint: &Paint, leaf: bool) {
+    if leaf {
+        child.insert(crate::pool::LeafMesh);
+    }
     match (paint, leaf) {
         (Paint::Standard { trunk, .. }, false) => child.insert(MeshMaterial3d(trunk.clone())),
         (Paint::Standard { foliage, .. }, true) => child.insert(MeshMaterial3d(foliage.clone())),

@@ -308,6 +308,136 @@ pub(crate) fn fill_pooled_shapes(
 #[derive(Component)]
 pub(crate) struct PooledTreeSpawned;
 
+/// Marks a 3D level-of-detail child mesh (LOD0/1/2 wood or leaves) of a
+/// [`PooledTree`], as opposed to its distant impostor quad. Distant trees that
+/// have an impostor despawn only their [`LodMesh`] children while parked.
+#[derive(Component)]
+pub(crate) struct LodMesh;
+
+/// Marks a [`PooledTree`] whose 3D LOD children are currently parked (despawned)
+/// because it is far beyond its impostor handover distance and draws exclusively
+/// via its impostor quad.
+#[derive(Component)]
+pub(crate) struct TreeLodsParked;
+
+/// Metres beyond `impostor` at which a parked tree restores its 3D LOD children
+/// (ensuring LOD2 is ready well before the impostor cross-fade starts).
+const LOD_UNPARK_BUFFER: f32 = 35.0;
+
+/// Metres beyond `impostor` at which an unparked tree parks its 3D LOD children
+/// (40 m hysteresis band above [`LOD_UNPARK_BUFFER`]).
+const LOD_PARK_BUFFER: f32 = 75.0;
+
+/// Camera travel distance squared (world units²) before re-evaluating parked
+/// pooled trees when no prior pass overflowed its per-frame budget.
+const LOD_STREAM_MOVE_SQ: f32 = 36.0;
+
+/// Maximum parked/unparked tree transitions per frame.
+const MAX_LOD_STREAM_PER_FRAME: usize = 96;
+
+#[derive(Default)]
+pub(crate) struct LodStreamState {
+    last_cam: Option<Vec3>,
+    last_scale: f32,
+    overflow: bool,
+}
+
+fn effective_lod_scale(lod: &LodScale, zoom: &ZoomScale, units: &FloraUnits) -> f32 {
+    let unit = units.units_per_metre;
+    let scale = lod.0 * zoom.0 * unit;
+    if scale.is_finite() && scale > 0.0 { scale } else { unit }
+}
+
+fn main_camera_pos(cameras: &Query<(&Camera, &GlobalTransform), With<Camera3d>>) -> Option<Vec3> {
+    cameras
+        .iter()
+        .filter(|(camera, _)| camera.is_active)
+        .min_by_key(|(camera, _)| camera.order)
+        .map(|(_, at)| at.translation())
+}
+
+fn tree_world_pos(global: Option<&GlobalTransform>, local: &Transform) -> Vec3 {
+    if let Some(gt) = global {
+        let t = gt.translation();
+        if t != Vec3::ZERO || local.translation == Vec3::ZERO {
+            return t;
+        }
+    }
+    local.translation
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lod_children(
+    commands: &mut Commands,
+    tree: Entity,
+    variant: &PoolVariant,
+    materials: &PoolMaterials,
+    distances: LodDistances,
+    has_impostor: bool,
+    units: f32,
+    tag: &MeshTag,
+    quiet: bool,
+    leaves_quiet: bool,
+) {
+    let LodDistances { lod1, lod2, impostor } = distances;
+    // Without an impostor the last level of detail is drawn at any distance.
+    let bands = [
+        banded(0.0, lod1, units),
+        banded(lod1, lod2, units),
+        banded(lod2, if has_impostor { impostor } else { f32::INFINITY }, units),
+    ];
+    // `NoAutoAabb`: the children keep these boxes. Bevy would otherwise recompute every new
+    // child's from all of its mesh's vertices (100 000 trees: seconds of loading) and replace
+    // the impostor's, which reaches past the quad.
+    let mut spawn = |mesh: &Handle<Mesh>, leaf: bool, range: &(LodBand, VisibilityRange), bounds: Aabb| {
+        let child = match materials {
+            PoolMaterials::Flora { wood, leaves } => {
+                let material = if leaf { leaves } else { wood };
+                commands
+                    .spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(material.clone()),
+                        range.clone(),
+                        bounds,
+                        NoAutoAabb,
+                        LodMesh,
+                        tag.clone(),
+                        ChildOf(tree),
+                    ))
+                    .id()
+            }
+            PoolMaterials::Standard { wood, leaves } => {
+                let material = if leaf { leaves } else { wood };
+                commands
+                    .spawn((
+                        Mesh3d(mesh.clone()),
+                        MeshMaterial3d(material.clone()),
+                        range.clone(),
+                        bounds,
+                        NoAutoAabb,
+                        LodMesh,
+                        tag.clone(),
+                        ChildOf(tree),
+                    ))
+                    .id()
+            }
+        };
+        if leaf {
+            commands.entity(child).insert(LeafMesh);
+        }
+        if quiet || (leaf && leaves_quiet) {
+            commands.entity(child).insert(NotShadowCaster);
+        }
+    };
+    for (level, range) in bands.into_iter().enumerate() {
+        let bounds = variant.bounds[level];
+        spawn(&variant.lods[level], false, &range, bounds);
+        if let Some(leaves) = &variant.leaves[level] {
+            spawn(leaves, true, &range, bounds);
+        }
+    }
+}
+
 /// Build a pool of `variants` trees (at least 1) from `params`, as they look at
 /// `age` (`f32::INFINITY` for mature trees). The meshes are added to `meshes`; the
 /// materials are made by the plugin when the pool is first drawn.
@@ -901,20 +1031,35 @@ pub(crate) fn spawn_pooled_trees(
     mut textures: TextureLibrary,
     recolors: Res<PoolRecolors>,
     trees: Query<
-        (Entity, &PooledTree, Option<&PooledLook>, Option<&crate::TreeCondition>, Option<&crate::condition::ConditionShown>, Option<&crate::CanopySurface>, Has<NotShadowCaster>),
+        (
+            Entity,
+            &PooledTree,
+            Option<&GlobalTransform>,
+            &Transform,
+            Option<&PooledLook>,
+            Option<&crate::TreeCondition>,
+            Option<&crate::condition::ConditionShown>,
+            Option<&crate::CanopySurface>,
+            Has<NotShadowCaster>,
+        ),
         Without<PooledTreeSpawned>,
     >,
-    units: Res<FloraUnits>,
+    view: (Res<FloraUnits>, Res<LodScale>, Res<ZoomScale>, Query<(&Camera, &GlobalTransform), With<Camera3d>>),
+    leaf_shadows: Option<Res<crate::shadows::FloraLeafShadows>>,
     mut slots: ResMut<crate::glide::GlideSlots>,
     mut warned: Local<bool>,
 ) {
+    let (units_res, lod_scale, zoom, cameras) = view;
     let wind = wind.as_deref().filter(|_| flora_support.is_some());
-    let units = units.units_per_metre;
+    let units = units_res.units_per_metre;
+    let lod_factor = effective_lod_scale(&lod_scale, &zoom, &units_res);
+    let cam_pos = main_camera_pos(&cameras);
+    let leaves_quiet = leaf_shadows.as_deref().is_some_and(|s| !s.enabled);
     make_pool_materials(&mut pools, &recolors, wind, &mut flora, &mut shared.0, &mut standard, &mut textures);
     // A tree whose pool is not ready yet is skipped, not counted: it must not
     // keep trees of a ready pool from getting their children.
     let mut spawned = 0;
-    for (tree, pooled, look, condition, shown, surface, quiet) in &trees {
+    for (tree, pooled, global, local, look, condition, shown, surface, quiet) in &trees {
         let Some(pool) = pools.get(&pooled.pool) else {
             continue;
         };
@@ -938,26 +1083,8 @@ pub(crate) fn spawn_pooled_trees(
             continue;
         }
 
-        let LodDistances {
-            lod1,
-            lod2,
-            impostor,
-        } = pool.lod.distances;
+        let impostor = pool.lod.distances.impostor;
         let has_impostor = variant.impostor.is_some();
-        // Without an impostor the last level of detail is drawn at any distance.
-        let bands = [
-            banded(0.0, lod1, units),
-            banded(lod1, lod2, units),
-            banded(
-                lod2,
-                if has_impostor {
-                    impostor
-                } else {
-                    f32::INFINITY
-                },
-                units,
-            ),
-        ];
         let look = look.map_or(0, |look| look.0 as usize);
         let Some(materials) = pool.materials.get(look % pool.materials.len().max(1)) else {
             continue;
@@ -969,50 +1096,25 @@ pub(crate) fn spawn_pooled_trees(
             shown,
             surface,
         ));
-        // `NoAutoAabb`: the children keep these boxes. Bevy would otherwise recompute every new
-        // child's from all of its mesh's vertices (100 000 trees: seconds of loading) and replace
-        // the impostor's, which reaches past the quad.
-        let mut spawn = |mesh: &Handle<Mesh>, leaf: bool, range: &(LodBand, VisibilityRange), bounds: Aabb| {
-            let child = match materials {
-                PoolMaterials::Flora { wood, leaves } => {
-                    let material = if leaf { leaves } else { wood };
-                    commands
-                        .spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(material.clone()),
-                            range.clone(),
-                            bounds,
-                            NoAutoAabb,
-                            tag.clone(),
-                            ChildOf(tree),
-                        ))
-                        .id()
-                }
-                PoolMaterials::Standard { wood, leaves } => {
-                    let material = if leaf { leaves } else { wood };
-                    commands
-                        .spawn((
-                            Mesh3d(mesh.clone()),
-                            MeshMaterial3d(material.clone()),
-                            range.clone(),
-                            bounds,
-                            NoAutoAabb,
-                            tag.clone(),
-                            ChildOf(tree),
-                        ))
-                        .id()
-                }
-            };
-            if quiet {
-                commands.entity(child).insert(NotShadowCaster);
-            }
-        };
-        for (level, range) in bands.into_iter().enumerate() {
-            let bounds = variant.bounds[level];
-            spawn(&variant.lods[level], false, &range, bounds);
-            if let Some(leaves) = &variant.leaves[level] {
-                spawn(leaves, true, &range, bounds);
-            }
+        let start_parked = has_impostor
+            && impostor.is_finite()
+            && cam_pos.is_some_and(|cam| {
+                let park_r = (impostor + LOD_PARK_BUFFER) * lod_factor;
+                tree_world_pos(global, local).distance_squared(cam) > park_r * park_r
+            });
+        if !start_parked {
+            spawn_lod_children(
+                &mut commands,
+                tree,
+                variant,
+                materials,
+                pool.lod.distances,
+                has_impostor,
+                units,
+                &tag,
+                quiet,
+                leaves_quiet,
+            );
         }
         if let Some(atlas) = &variant.impostor
             && let Some(material) = atlas.materials.get(look % atlas.materials.len().max(1))
@@ -1041,7 +1143,11 @@ pub(crate) fn spawn_pooled_trees(
                 (false, _) => commands.spawn((drawn, NotShadowCaster, ChildOf(tree))),
             };
         }
-        commands.entity(tree).insert(PooledTreeSpawned);
+        if start_parked {
+            commands.entity(tree).insert((PooledTreeSpawned, TreeLodsParked));
+        } else {
+            commands.entity(tree).insert(PooledTreeSpawned);
+        }
         spawned += 1;
         if spawned >= MAX_TREES_PER_FRAME {
             break;
@@ -1049,13 +1155,146 @@ pub(crate) fn spawn_pooled_trees(
     }
 }
 
+/// Stream 3D LOD children of distant [`PooledTree`]s that have an impostor:
+/// despawn the 6 unused 3D LOD meshes once a tree is well past its impostor
+/// distance, and restore them with a 35 m safety margin before LOD2 fades in.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn stream_pooled_lods(
+    mut commands: Commands,
+    pools: Res<Assets<TreePool>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    lod_scale: Res<LodScale>,
+    zoom: Res<ZoomScale>,
+    units: Res<FloraUnits>,
+    leaf_shadows: Option<Res<crate::shadows::FloraLeafShadows>>,
+    mut slots: ResMut<crate::glide::GlideSlots>,
+    parked: Query<
+        (
+            Entity,
+            &PooledTree,
+            Option<&GlobalTransform>,
+            &Transform,
+            Option<&PooledLook>,
+            Option<&crate::TreeCondition>,
+            Option<&crate::condition::ConditionShown>,
+            Option<&crate::CanopySurface>,
+            Has<NotShadowCaster>,
+        ),
+        (With<PooledTreeSpawned>, With<TreeLodsParked>),
+    >,
+    unparked: Query<
+        (Entity, &PooledTree, Option<&GlobalTransform>, &Transform, &Children),
+        (With<PooledTreeSpawned>, Without<TreeLodsParked>, Without<crate::felling::Felled>),
+    >,
+    lod_meshes: Query<(), With<LodMesh>>,
+    mut state: Local<LodStreamState>,
+) {
+    let Some(cam_pos) = main_camera_pos(&cameras) else {
+        return;
+    };
+    let scale = effective_lod_scale(&lod_scale, &zoom, &units);
+    let moved = state.last_cam.is_none_or(|prev| prev.distance_squared(cam_pos) >= LOD_STREAM_MOVE_SQ);
+    let scale_changed = (scale - state.last_scale).abs() > 1.0e-4;
+    if !moved && !scale_changed && !state.overflow {
+        return;
+    }
+
+    let unit = units.units_per_metre;
+    let leaves_quiet = leaf_shadows.as_deref().is_some_and(|s| !s.enabled);
+    let mut ops = 0usize;
+    let mut overflow = false;
+
+    // 1. Unpark approaching trees first so LOD2 is always present before the impostor fades out.
+    for (tree, pooled, global, local, look, condition, shown, surface, quiet) in &parked {
+        let Some(pool) = pools.get(&pooled.pool) else {
+            continue;
+        };
+        let impostor = pool.lod.distances.impostor;
+        let variant = &pool.variants[pooled.variant as usize % pool.variants.len()];
+        let has_impostor = variant.impostor.is_some();
+        let should_unpark = !has_impostor || !impostor.is_finite() || {
+            let unpark_r = (impostor + LOD_UNPARK_BUFFER) * scale;
+            tree_world_pos(global, local).distance_squared(cam_pos) <= unpark_r * unpark_r
+        };
+        if !should_unpark {
+            continue;
+        }
+        let look = look.map_or(0, |l| l.0 as usize);
+        let Some(materials) = pool.materials.get(look % pool.materials.len().max(1)) else {
+            continue;
+        };
+        let tag = MeshTag::new(crate::condition::tag_for(
+            slots.tag(pooled.pool.id(), (look % pool.looks.len().max(1)) as u32),
+            condition,
+            shown,
+            surface,
+        ));
+        spawn_lod_children(
+            &mut commands,
+            tree,
+            variant,
+            materials,
+            pool.lod.distances,
+            has_impostor,
+            unit,
+            &tag,
+            quiet,
+            leaves_quiet,
+        );
+        commands.entity(tree).remove::<TreeLodsParked>();
+        ops += 1;
+        if ops >= MAX_LOD_STREAM_PER_FRAME {
+            overflow = true;
+            break;
+        }
+    }
+
+    // 2. Park distant trees whose 3D LOD meshes can never render while beyond the impostor band.
+    if !overflow {
+        for (tree, pooled, global, local, children) in &unparked {
+            let Some(pool) = pools.get(&pooled.pool) else {
+                continue;
+            };
+            let impostor = pool.lod.distances.impostor;
+            if !impostor.is_finite() {
+                continue;
+            }
+            let variant = &pool.variants[pooled.variant as usize % pool.variants.len()];
+            if variant.impostor.is_none() {
+                continue;
+            }
+            let park_r = (impostor + LOD_PARK_BUFFER) * scale;
+            if tree_world_pos(global, local).distance_squared(cam_pos) <= park_r * park_r {
+                continue;
+            }
+            for child in children.iter() {
+                if lod_meshes.contains(child) {
+                    commands.entity(child).despawn();
+                }
+            }
+            commands.entity(tree).insert(TreeLodsParked);
+            ops += 1;
+            if ops >= MAX_LOD_STREAM_PER_FRAME {
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    state.last_cam = Some(cam_pos);
+    state.last_scale = scale;
+    state.overflow = overflow;
+}
+
 /// [`NotShadowCaster`] on a tree (pooled or procedural) reaches every mesh the plugin draws it
 /// with: given to the children when it arrives or when they change (a rebuild, a new level of
 /// detail), taken back off them when it leaves the tree. Impostors cast only for a pool that asks
 /// ([`CastingImpostor`]), so the others keep it.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn sync_shadow_casting(
     mut commands: Commands,
+    leaf_shadows: Option<Res<crate::shadows::FloraLeafShadows>>,
+    mut last_leaves_quiet: Local<bool>,
     quieted: Query<
         &Children,
         (
@@ -1066,8 +1305,31 @@ pub(crate) fn sync_shadow_casting(
     >,
     mut removed: RemovedComponents<NotShadowCaster>,
     casting: Query<&Children, (Or<(With<PooledTree>, With<ProceduralTree>, With<crate::deadfall::PooledDeadfall>)>, Without<NotShadowCaster>)>,
-    meshes: Query<(Has<NotShadowCaster>, Has<MeshMaterial3d<ImpostorMaterial>>, Has<CastingImpostor>), With<Mesh3d>>,
+    meshes: Query<
+        (Has<NotShadowCaster>, Has<MeshMaterial3d<ImpostorMaterial>>, Has<CastingImpostor>, Has<LeafMesh>),
+        With<Mesh3d>,
+    >,
+    leaves_all: Query<(Entity, &ChildOf, Has<NotShadowCaster>), With<LeafMesh>>,
+    new_leaves: Query<Entity, (Added<LeafMesh>, Without<NotShadowCaster>)>,
+    quiet_parents: Query<(), With<NotShadowCaster>>,
 ) {
+    let leaves_quiet = leaf_shadows.as_deref().is_some_and(|s| !s.enabled);
+    if leaves_quiet != *last_leaves_quiet {
+        *last_leaves_quiet = leaves_quiet;
+        for (leaf, parent, is_quiet) in &leaves_all {
+            if leaves_quiet {
+                if !is_quiet {
+                    commands.entity(leaf).insert(NotShadowCaster);
+                }
+            } else if is_quiet && !quiet_parents.contains(parent.parent()) {
+                commands.entity(leaf).remove::<NotShadowCaster>();
+            }
+        }
+    } else if leaves_quiet {
+        for leaf in &new_leaves {
+            commands.entity(leaf).insert(NotShadowCaster);
+        }
+    }
     for children in &quieted {
         for child in children.iter() {
             if let Ok((false, ..)) = meshes.get(child) {
@@ -1080,14 +1342,20 @@ pub(crate) fn sync_shadow_casting(
             continue;
         };
         for child in children.iter() {
-            if let Ok((true, impostor, casts)) = meshes.get(child)
+            if let Ok((true, impostor, casts, is_leaf)) = meshes.get(child)
                 && (!impostor || casts)
+                && !(is_leaf && leaves_quiet)
             {
                 commands.entity(child).remove::<NotShadowCaster>();
             }
         }
     }
 }
+
+/// Marks a foliage (leaf/flower) child mesh so [`crate::shadows::FloraLeafShadows`]
+/// can silence leaf shadow casting without silencing trunks and branches.
+#[derive(Component)]
+pub(crate) struct LeafMesh;
 
 /// Marks the impostor of a pooled tree whose pool casts impostor shadows
 /// ([`LodSettings::impostor_shadows`]): it casts unless its tree carries [`NotShadowCaster`].
@@ -2511,5 +2779,67 @@ mod tests {
         app.world_mut().entity_mut(camera).insert(Projection::default());
         app.update();
         drawn_at(&app, 1.0);
+    }
+
+    #[test]
+    fn distant_trees_with_impostors_park_and_unpark_their_3d_lods() {
+        use bevy::math::Vec2;
+        let mut app = app();
+        let lod = LodSettings::default();
+        let impostor = lod.distances.impostor;
+        let mut pool = app.world_mut().resource_scope(|_, mut meshes: Mut<Assets<Mesh>>| {
+            build_pool(&crate::presets::TreePreset::Oak.params(), 1, f32::INFINITY, &lod, &mut meshes)
+        });
+        pool.variants[0].impostor = Some(ImpostorAtlas {
+            albedo: Handle::default(),
+            surface: Handle::default(),
+            views: 8,
+            size: Vec2::new(8.0, 12.0),
+            center_y: 6.0,
+            materials: vec![Handle::default()],
+            quad: Handle::default(),
+        });
+        let pool = app.world_mut().resource_mut::<Assets<TreePool>>().add(pool);
+
+        let camera = app
+            .world_mut()
+            .spawn((Camera3d::default(), Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        let near = app
+            .world_mut()
+            .spawn((
+                PooledTree { pool: pool.clone(), variant: 0 },
+                Transform::from_xyz(20.0, 0.0, 0.0),
+                GlobalTransform::from_xyz(20.0, 0.0, 0.0),
+            ))
+            .id();
+        let far = app
+            .world_mut()
+            .spawn((
+                PooledTree { pool, variant: 0 },
+                Transform::from_xyz(impostor + LOD_PARK_BUFFER + 50.0, 0.0, 0.0),
+                GlobalTransform::from_xyz(impostor + LOD_PARK_BUFFER + 50.0, 0.0, 0.0),
+            ))
+            .id();
+
+        app.update();
+        app.update();
+
+        // Near tree spawns with 3D LODs + impostor; far tree spawns parked with impostor only.
+        assert!(app.world().get::<TreeLodsParked>(near).is_none());
+        assert!(app.world().get::<TreeLodsParked>(far).is_some());
+        assert_eq!(app.world().get::<Children>(far).unwrap().len(), 1, "parked tree keeps only its impostor");
+        assert!(app.world().get::<Children>(near).unwrap().len() > 1, "near tree has 3D LOD meshes");
+
+        // Move camera near the far tree: far unparks, near parks.
+        let moved = Transform::from_xyz(impostor + LOD_PARK_BUFFER + 40.0, 0.0, 0.0);
+        app.world_mut().entity_mut(camera).insert((moved, GlobalTransform::from(moved)));
+        app.update();
+        app.update();
+
+        assert!(app.world().get::<TreeLodsParked>(far).is_none(), "approaching tree unparks its 3D LODs");
+        assert!(app.world().get::<Children>(far).unwrap().len() > 1, "unparked tree restored its 3D LOD meshes");
+        assert!(app.world().get::<TreeLodsParked>(near).is_some(), "receding tree parks its 3D LODs");
+        assert_eq!(app.world().get::<Children>(near).unwrap().len(), 1, "newly parked tree keeps only its impostor");
     }
 }

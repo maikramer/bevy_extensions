@@ -382,7 +382,7 @@ pub(crate) fn turn_into_deadfall(
         commands
             .entity(entity)
             .despawn_related::<Children>()
-            .remove::<(crate::pool::PooledTree, crate::pool::PooledTreeSpawned, crate::pool::PooledShapeFilled, TreeShape, IntoDeadfall)>()
+            .remove::<(crate::pool::PooledTree, crate::pool::PooledTreeSpawned, crate::pool::TreeLodsParked, crate::pool::PooledShapeFilled, TreeShape, IntoDeadfall)>()
             .insert(PooledDeadfall { pool: pooled.pool.clone(), variant: pooled.variant, kind: into.0 });
     }
 }

@@ -34,6 +34,25 @@ pub struct FloraShadows {
     pub radius: f32,
 }
 
+/// Optional gate for foliage (leaf) shadow casting, independent of trunks/branches.
+///
+/// When `enabled == false` (e.g., at night when the directional sun is off and
+/// only ground-level point lights cast shadows), tree trunks and branches keep
+/// casting shadows while canopy leaf cards receive [`NotShadowCaster`] so
+/// point-light cubemaps do not render millions of alpha-tested triangles upward
+/// into the empty night sky. Defaults to `true` when absent.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq, Reflect)]
+pub struct FloraLeafShadows {
+    /// Whether canopy foliage meshes cast shadows (`true` by default).
+    pub enabled: bool,
+}
+
+impl Default for FloraLeafShadows {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// On a tree [`cut_far_shadows`] quieted: the [`NotShadowCaster`] beside it is the range's to take
 /// back.
 #[derive(Component)]

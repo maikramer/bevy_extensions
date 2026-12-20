@@ -234,6 +234,7 @@ impl GrassSettings {
         orthographic_lod: 1,
         instance_capacity: 250_000,
         max_interactors: 64,
+        blade_rows: [5, 3, 1],
         ..Self::HIGH
     };
     /// RTX 3060 / RX 6700 class. The default. The tiers differ in the first

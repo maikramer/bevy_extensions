@@ -1,5 +1,38 @@
 # Forks vendorizados (Bevy 0.20)
 
+**Revisão 2026-12-08 (ronda de atualização)**: os 13 forks foram comparados com
+o upstream (índice do crates.io + repositório, por SHA). **Todos estão na última
+versão publicada** e nenhum patch local foi aceite a montante — nenhuma condição
+de des-vendor está reunida. A acompanhar:
+- o `main` do Jackdaw (`jbuehler23/jackdaw`) tem 39 commits por publicar que
+  tocam o `jackdaw_runtime` e o `jackdaw_scene_types` (dock/feathers): a
+  próxima tag obriga a rebasear os três patches de performance;
+- `rerecast` 1.0.0 saiu a 2026-11-15 (sem `bevy_reflect`), mas o
+  `bevy_rerecast_core` 0.6.1 ainda pede `rerecast ^0.5` e os fixes do
+  `poly_mesh.rs` não estão a montante — fica na linha 0.5.1;
+- `bevy_fluid` (git, `rev 2bfa8d7`, no `Cargo.toml` do Vael) **não** passa para o
+  registry: o 0.1.0 publicado difere em 8 ficheiros de `src/` e declara
+  `glam ^0.34.3` e `pollster ^1`, fora da árvore do Bevy 0.20 (glam 0.33);
+- `noetic` 0.0.5 e `bevy_skeleton_modifiers` 0.1.1 continuam presos: o upstream
+  ainda declara `bevy =0.20.0` e `=0.19.1`.
+
+Os `Cargo.lock` destas pastas vêm dentro do `.crate` publicado. Só os que estão
+em `exclude` no `Cargo.toml` da raiz resolvem sozinhos; os do `bevy_lights`,
+`jackdaw_runtime` e `jackdaw_scene_types` não estão em `members` nem em
+`exclude` e dão «current package believes it's in a workspace when it's not» —
+os patches desses três testam-se pelo workspace do Vael.
+
+**Adição 2026-12-07 — `bevy_elements/`**: cópia do crate publicado
+(`bevy_elements` 0.8.1, bevy-coven) com a **escala de jogo da lua e do céu
+nocturno**, ligada por `[patch.crates-io]` no `Cargo.toml` do Vael **e** no da
+engine (por enquanto só o jogo o usa). A noite do Vael está presa a um piso de
+exposição onde as luzes práticas leem; a essa exposição a lua física (0,31 lux
+na lua cheia) e o céu sem lua não chegam a um nível de cor.
+`CelestialSettings::{moon_gain, night_sky_gain}` (1,0 = o crate físico)
+multiplicam a luz que a cena recebe — a lua com a fase, a altura, as nuvens e o
+horizonte do crate — sem mexer na medição da exposição. Detalhe, testes e
+condição de des-vendor em [`bevy_elements/VAEL_PATCH.md`](bevy_elements/VAEL_PATCH.md).
+
 **Adição 2026-11-29 — `noetic/`**: cópia do repositório upstream
 [`Heryk13/noetic`](https://github.com/Heryk13/noetic) (0.0.5, MIT/Apache) no
 commit [`5d473f9`](https://github.com/Heryk13/noetic/commit/5d473f9070b03a3af351ed74978f5963ac44a4b7),

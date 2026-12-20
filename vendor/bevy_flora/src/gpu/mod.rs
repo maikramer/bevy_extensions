@@ -132,6 +132,14 @@ pub struct GpuGrowthSupport(pub bool);
 #[derive(Resource)]
 pub(crate) struct GrowthMaterialAdded;
 
+/// Opt-out resource: insert before adding [`FloraPlugin`](crate::FloraPlugin) when
+/// the app only uses pooled or CPU-grown trees and never uses [`GpuGrowth`].
+/// Keeps [`Assets<GrowthMaterial>`] available while skipping the unused
+/// `MaterialPlugin::<GrowthMaterial>` (avoiding its per-frame `PostUpdate`
+/// specialization pass).
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct DisableGpuGrowth;
+
 /// Register what GPU growth needs: the support flag, and, when the renderer's
 /// plugins have already been added, the material and its shaders.
 ///
@@ -140,7 +148,10 @@ pub(crate) struct GrowthMaterialAdded;
 /// asset types, and `GpuGrowthSupport` stays `false`, so trees grow on the CPU.
 pub(crate) fn build(app: &mut App) {
     app.init_resource::<GpuGrowthSupport>().register_type::<GpuGrowth>();
-    if app.get_sub_app(RenderApp).is_some() && app.is_plugin_added::<PbrPlugin>() {
+    if !app.world().contains_resource::<DisableGpuGrowth>()
+        && app.get_sub_app(RenderApp).is_some()
+        && app.is_plugin_added::<PbrPlugin>()
+    {
         material::add_shaders(app);
         app.add_plugins(MaterialPlugin::<GrowthMaterial>::default())
             .insert_resource(GrowthMaterialAdded);

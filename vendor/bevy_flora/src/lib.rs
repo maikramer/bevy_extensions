@@ -468,7 +468,7 @@ pub use falling::{DropLeaves, FallingLeaves, LeafBurst};
 pub use felling::{BuckTree, FellTree, Felled, TreeBucked, TreeLanded, TreeLog, TreeNotch, TreeStump};
 pub use fire::{BURNT, Burnt, FireCell, FireSnapshot, FireSpot, FireSpread, FloraFire, TreeBurnt};
 pub use foliage::LeafPoint;
-pub use gpu::{GpuGrowth, GpuGrowthSupport, GrowthExtension, GrowthMaterial};
+pub use gpu::{DisableGpuGrowth, GpuGrowth, GpuGrowthSupport, GrowthExtension, GrowthMaterial};
 pub use ground::FloraGround;
 pub use growth::GrowthParams;
 pub use harvest::{FallenFruit, FallingFruit, Fruit, FruitFell, TreeFruit};
@@ -495,7 +495,7 @@ pub use presets::{TreePreset, UnknownPreset};
 pub use rng::SeededRng;
 pub use scatter::{PointGrid, Scatter, ScatterPoint, poisson_disc};
 pub use see_through::SeeThroughTrees;
-pub use shadows::FloraShadows;
+pub use shadows::{FloraLeafShadows, FloraShadows};
 pub use push::{FoliagePusher, MAX_PUSHERS};
 pub use shading::{
     FloraExtension, FloraKey, FloraMaterial, FloraMaterialSupport, FloraSeason, FloraUniform, FloraWetness,

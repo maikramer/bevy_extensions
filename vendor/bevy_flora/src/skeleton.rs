@@ -636,6 +636,48 @@ fn push_node(skeleton: &mut Skeleton, mut node: Node) -> usize {
     skeleton.nodes.len() - 1
 }
 
+/// A tree grows farther into a clearing than towards its neighbours. Use a
+/// separate stream so the favoured side and the spacing of whorls are stable
+/// even when pruning changes the number of primaries.
+struct CrownGrowth {
+    opening: f32,
+    breadth: f32,
+    lobes: f32,
+    tiers: f32,
+    strength: f32,
+}
+
+impl CrownGrowth {
+    fn new(params: &TreeParams) -> Self {
+        let mut rng = SeededRng::from_parts(params.seed, 0x4352_4f57);
+        let b = &params.branches;
+        // On squat trees the limbs, not the short trunk, support the crown
+        // after felling. Fade the extra reach out as limbs grow past trunk
+        // height. Ground cover has no load-bearing branches.
+        let freedom = if params.undergrowth { 1.0 } else { (2.0 - b.length).clamp(0.0, 1.0) };
+        Self {
+            opening: rng.range(0.0, TAU),
+            breadth: rng.range(-0.13, 0.09),
+            lobes: rng.range(0.0, TAU),
+            tiers: rng.range(4.0, 7.0),
+            strength: (b.length_variation * 6.0).clamp(0.0, 1.0) * freedom,
+        }
+    }
+
+    fn reach(&self, azimuth: f32, height: f32, conical: bool) -> f32 {
+        let side = (azimuth - self.opening).cos();
+        let relief = if conical {
+            // Longer shelves alternate with short, recessed whorls.
+            0.18 * (height * self.tiers * TAU + self.lobes).cos()
+        } else {
+            // Broad crowns break into lobes that turn as the tree rises.
+            0.12 * (3.0 * azimuth + self.lobes + 2.0 * height).cos()
+        };
+        let change = self.breadth + 0.17 * side + relief;
+        1.0 + self.strength * change.clamp(-0.38, 0.24) * (1.0 - 0.5 * height)
+    }
+}
+
 /// Primary branches along the trunk on a phyllotaxis spiral.
 fn generate_primaries(params: &TreeParams, rng: &mut SeededRng) -> Vec<Node> {
     let trunk = &params.trunk;
@@ -652,6 +694,8 @@ fn generate_primaries(params: &TreeParams, rng: &mut SeededRng) -> Vec<Node> {
 
     let spacing = 1.0 / (b.density + 0.001);
     let branch_count = ((zone_length / spacing).floor() as i32).min(MAX_NODES as i32);
+    let crown = CrownGrowth::new(params);
+    let conical = b.crown_shape == crate::crown::CrownShape::Conical;
 
     for i in 0..branch_count {
         let base_height = start_height + spacing * i as f32;
@@ -710,7 +754,8 @@ fn generate_primaries(params: &TreeParams, rng: &mut SeededRng) -> Vec<Node> {
             * b.length
             * final_mult
             * dominance_mult
-            * rng.range(variation_min, 1.0);
+            * rng.range(variation_min, 1.0)
+            * crown.reach(angle_rad, height_ratio, conical);
 
         let direction = if b.angle_curve.abs() > 0.001 {
             let angle_adjustment = b.angle_curve * height_ratio * 30.0f32.to_radians();
@@ -967,6 +1012,23 @@ mod tests {
                 assert!(p < i, "{}: node {i} parent {p}", preset.name());
             }
         }
+    }
+
+    #[test]
+    fn crown_reach_is_bounded_and_respects_uniform_length() {
+        let mut params = TreePreset::Pine.params();
+        for seed in 0..24 {
+            params.seed = seed;
+            let growth = CrownGrowth::new(&params);
+            for conical in [false, true] {
+                for i in 0..32 {
+                    let reach = growth.reach(i as f32 * 0.7, i as f32 / 32.0, conical);
+                    assert!((0.62..=1.24).contains(&reach));
+                }
+            }
+        }
+        params.branches.length_variation = 0.0;
+        assert_eq!(CrownGrowth::new(&params).reach(1.0, 0.5, true), 1.0);
     }
 
     #[test]

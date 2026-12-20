@@ -41,7 +41,9 @@ use crate::mesh::trunk::{trunk_mesh_with, trunk_pieces};
 use crate::pipeline::{aged_skeleton, build_aged};
 use crate::plugin::{CoarseLevel, Growing, Paint, ProceduralTree, TreeAge, TreeRender, paint_child};
 use crate::shape::WoodCapsule;
-use crate::pool::{PoolColors, PoolRecolors, PooledLook, PooledShapeFilled, PooledTree, PooledTreeSpawned, TreePool};
+use crate::pool::{
+    PoolColors, PoolRecolors, PooledLook, PooledShapeFilled, PooledTree, PooledTreeSpawned, TreeLodsParked, TreePool,
+};
 use crate::recolor::{CutWood, FromPool, TreeColors};
 use crate::shading::{FloraMaterial, FloraWindBuffer, SharedFlora, TextureLibrary, TreeShake, TreeShakes};
 use crate::params::TreeParams;
@@ -348,7 +350,7 @@ pub(crate) fn start_felling(
             commands
                 .entity(entity)
                 .despawn_related::<Children>()
-                .remove::<(PooledTree, PooledTreeSpawned, PooledShapeFilled, PooledLook)>()
+                .remove::<(PooledTree, PooledTreeSpawned, TreeLodsParked, PooledShapeFilled, PooledLook)>()
                 .insert((ProceduralTree(params), TreeAge(pool.age), TreeColors(colors), from_pool(pool, pooled, look)));
             continue;
         }
@@ -514,7 +516,7 @@ pub(crate) fn carve_notches(
             commands
                 .entity(entity)
                 .despawn_related::<Children>()
-                .remove::<(PooledTree, PooledTreeSpawned, PooledShapeFilled, PooledLook)>()
+                .remove::<(PooledTree, PooledTreeSpawned, TreeLodsParked, PooledShapeFilled, PooledLook)>()
                 .insert((ProceduralTree(params), TreeAge(pool.age), TreeColors(colors), from_pool(pool, pooled, look)));
             continue;
         }
