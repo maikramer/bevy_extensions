@@ -313,28 +313,47 @@ fn collect_trimesh_slab_clusters(tris: &[[Vec3; 3]], ref_wy: f32, out: &mut Vec<
         aabbs.push((min, max));
     }
 
-    let mut visited = vec![false; n];
+    // A full scan for every neighbour stalled the first water update on
+    // dense shoreline meshes. Reject whole runs of triangles at once and
+    // visit the remaining bits in index order to preserve the contour order.
+    let mut pages: Vec<_> = aabbs
+        .chunks(64)
+        .map(|chunk| {
+            let mut min = chunk[0].0;
+            let mut max = chunk[0].1;
+            for &(lo, hi) in &chunk[1..] {
+                min = min.min(lo);
+                max = max.max(hi);
+            }
+            (min, max, u64::MAX >> (64 - chunk.len()))
+        })
+        .collect();
     let mut cluster = Vec::new();
     let mut stack = Vec::new();
-
     for start in 0..n {
-        if visited[start] {
+        let bit = 1u64 << (start % 64);
+        let remaining = &mut pages[start / 64].2;
+        if *remaining & bit == 0 {
             continue;
         }
-        visited[start] = true;
+        *remaining &= !bit;
         cluster.clear();
-        stack.clear();
         stack.push(start);
-
         while let Some(cur) = stack.pop() {
             cluster.push(tris[cur]);
             let (cmin, cmax) = aabbs[cur];
-            for next in 0..n {
-                if !visited[next] {
+            for (page, (min, max, remaining)) in pages.iter_mut().enumerate() {
+                if *remaining == 0 || cmax.cmplt(*min).any() || cmin.cmpgt(*max).any() {
+                    continue;
+                }
+                let mut candidates = *remaining;
+                while candidates != 0 {
+                    let offset = candidates.trailing_zeros() as usize;
+                    candidates &= candidates - 1;
+                    let next = page * 64 + offset;
                     let (nmin, nmax) = aabbs[next];
-                    if cmax.x >= nmin.x && cmin.x <= nmax.x && cmax.y >= nmin.y && cmin.y <= nmax.y
-                    {
-                        visited[next] = true;
+                    if cmax.cmpge(nmin).all() && cmin.cmple(nmax).all() {
+                        *remaining &= !(1u64 << offset);
                         stack.push(next);
                     }
                 }
@@ -507,6 +526,25 @@ pub fn collect_voxel_water_obstacles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slab_clusters_cross_block_boundaries_and_keep_separate_piers() {
+        let wall = |x| {
+            [
+                Vec3::new(x, -1., 0.),
+                Vec3::new(x, 1., 0.),
+                Vec3::new(x + 1., 1., 0.),
+            ]
+        };
+        for count in [0, 1, 63, 64, 65, 128, 129] {
+            let mut tris = vec![wall(0.); count];
+            tris.push(wall(1.));
+            tris.push(wall(12.));
+            let mut out = Vec::new();
+            collect_trimesh_slab_clusters(&tris, 0., &mut out);
+            assert_eq!(out.len(), 2, "first pier with {count} extra faces");
+        }
+    }
 
     #[test]
     fn flat_obstacle_does_not_panic() {
