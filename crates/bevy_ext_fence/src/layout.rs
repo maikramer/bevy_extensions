@@ -199,9 +199,59 @@ pub struct FenceLayout {
     pub beams: Vec<Beam>,
     pub tubes: Vec<Tube>,
     pub studs: Vec<Stud>,
+    /// As cordas penduradas entre duas pontas (cada uma é também um tubo
+    /// estático em `tubes`): um solver de corda pode trocar uma pela outra.
+    pub ropes: Vec<RopeLine>,
+}
+
+/// Uma corda pendurada entre duas pontas presas, em espaço local da peça.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RopeLine {
+    pub from: Vec3,
+    pub to: Vec3,
+    /// Flecha a meio (m).
+    pub sag: f32,
+    pub radius: f32,
+    pub sides: u32,
+    pub slot: Slot,
+    /// Índice do tubo estático que a desenha em `FenceLayout::tubes`.
+    pub tube: usize,
+}
+
+impl RopeLine {
+    /// Comprimento da curva `from → to` com a flecha em seno (a dos tubos).
+    pub fn length(&self) -> f32 {
+        let samples = 32;
+        let at = |t: f32| self.from.lerp(self.to, t) - Vec3::Y * (self.sag * (std::f32::consts::PI * t).sin());
+        (0..samples)
+            .map(|i| at(i as f32 / samples as f32).distance(at((i + 1) as f32 / samples as f32)))
+            .sum()
+    }
 }
 
 impl FenceLayout {
+    /// Regista o último tubo empurrado como corda (`from → to` com `sag`).
+    pub fn record_rope(&mut self, from: Vec3, to: Vec3, sag: f32, radius: f32, sides: u32, slot: Slot) {
+        if let Some(tube) = self.tubes.len().checked_sub(1) {
+            self.ropes.push(RopeLine { from, to, sag, radius, sides, slot, tube });
+        }
+    }
+
+    /// A mesma peça sem os tubos das cordas (que passam a ser simuladas).
+    pub fn without_rope_tubes(&self) -> FenceLayout {
+        let mut out = self.clone();
+        let mut drop: Vec<usize> = self.ropes.iter().map(|rope| rope.tube).collect();
+        drop.sort_unstable();
+        drop.dedup();
+        for index in drop.into_iter().rev() {
+            if index < out.tubes.len() {
+                out.tubes.remove(index);
+            }
+        }
+        out.ropes.clear();
+        out
+    }
+
     /// Altura máxima acima do chão (o colisor e o enquadramento usam-na).
     pub fn max_height(&self) -> f32 {
         self.posts
@@ -1108,6 +1158,16 @@ impl Pieces<'_> {
     /// Cordas em catenária entre as caras de fora dos postes, com um nó em
     /// cada ponta.
     fn ropes(&mut self) {
+        // Um poste inclinado tem o eixo fora da base à altura do nó.
+        // A mesma ancoragem alimenta o tubo, o nó e o solver de cordas.
+        let axes: Vec<_> = self.layout.beams.iter()
+            .filter(|beam| beam.role == Role::Post)
+            .map(|beam| (beam.from, beam.to))
+            .collect();
+        let anchor = |index: usize, y: f32| {
+            let (foot, tip) = axes[index];
+            foot.lerp(tip, ((y - foot.y) / (tip.y - foot.y)).clamp(0.0, 1.0))
+        };
         let spans = self.layout.spans.clone();
         let slot = self.secondary();
         let rope = self.style.rope;
@@ -1118,21 +1178,25 @@ impl Pieces<'_> {
             if direction == Vec3::ZERO {
                 continue;
             }
-            let normal = normal_of(direction);
-            let start = a.base + direction * a.half();
-            let end = b.base - direction * b.half();
-            let length = (end - start).length();
+            let length = (b.base - a.base).length() - a.half() - b.half();
+            if length <= 0.0 {
+                continue;
+            }
             for fraction in self.style.rail_fractions() {
                 let (mut ya, mut yb) = self.rail_ends(&a, &b, fraction, false);
                 ya += self.rng.sym(0.01);
                 yb += self.rng.sym(0.01);
-                let from = Vec3::new(start.x, ya, start.z) + normal * (a.depth * 0.5 + radius);
-                let to = Vec3::new(end.x, yb, end.z) + normal * (b.depth * 0.5 + radius);
+                let from = anchor(span.a, ya) + direction * (a.width.min(a.depth) * 0.36);
+                let to = anchor(span.b, yb) - direction * (b.width.min(b.depth) * 0.36);
                 let sag = self.style.rope_sag.clamp(0.0, 0.4) * length;
                 let sample = |t: f32| from.lerp(to, t) - Vec3::Y * (sag * (std::f32::consts::PI * t).sin());
                 let samples = 24;
                 let path: Vec<Vec3> = (0..=samples).map(|index| sample(index as f32 / samples as f32)).collect();
+                let before = self.layout.tubes.len();
                 self.tube(path, vec![radius; samples + 1], rope.sides.max(3), slot, a.base.y);
+                if self.layout.tubes.len() > before {
+                    self.layout.record_rope(from, to, sag, radius, rope.sides.max(3), slot);
+                }
                 for (ts, mirrored) in [([0.0, 0.02, 0.05, 0.08, 0.1], false), ([0.0, 0.02, 0.05, 0.08, 0.1], true)] {
                     let points: Vec<Vec3> = ts
                         .iter()
@@ -1618,6 +1682,19 @@ mod tests {
         assert!(second[0].y > first[0].y);
         let top_row = fence.tubes.last().unwrap().path[0].y;
         assert!(top_row > style.height * 0.75, "varas sobem até {top_row} m em {}", style.height);
+    }
+
+    #[test]
+    fn cordas_terminam_dentro_dos_postes_inclinados() {
+        let fence = build("0 0 2 0 2 2", &rope(), 42);
+        for rope in &fence.ropes {
+            for point in [rope.from, rope.to] {
+                assert!(fence.beams.iter().filter(|b| b.role == Role::Post).any(|beam| {
+                    let t = (point.y - beam.from.y) / (beam.to.y - beam.from.y);
+                    point.distance(beam.from.lerp(beam.to, t)) < beam.timber.width.min(beam.timber.depth) * 0.5
+                }));
+            }
+        }
     }
 
     #[test]

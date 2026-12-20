@@ -17,6 +17,7 @@
 //! - [`ragdoll`] — short death ragdolls ([`RagdollPlugin`]).
 //! - [`corpse`] — a marca de cadáver (filtro de IA/projéteis).
 //! - [`ik`] — IK de dois ossos dos pés, look-at da cabeça e offsets de ossos.
+//! - [`quadruped`] — IK das quatro patas dos quadrúpedes na encosta.
 //! - [`profiling`] — cópia local do contrato `viber::profiler::{Group, timed}`
 //!   (o `timed` real, com os anéis de stats, vive no `bevy_ext_engine`).
 
@@ -25,6 +26,7 @@ pub mod ik;
 pub mod physics;
 pub mod physics_fx;
 pub mod profiling;
+pub mod quadruped;
 pub mod ragdoll;
 
 pub use corpse::{Corpse, CORPSE_LIFETIME};

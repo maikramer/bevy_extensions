@@ -19,7 +19,7 @@ use super::{
     Behaviour, BehaviourCtx, BehaviourStatus, JointTarget, PuppetRequests, VirtualForce, priority,
 };
 use crate::ik::{align_palm, level, smootherstep, solve_arm_ik};
-use crate::part::{PuppetPart, Side};
+use crate::part::{Limb, PuppetPart, Side};
 
 /// Multi-stage physical get-up from supine (`face_up = true`) or prone (`face_up = false`).
 #[derive(Clone, Debug)]
@@ -27,6 +27,7 @@ pub struct PhysicalGetUp {
     pub face_up: bool,
     pub duration: f32,
     t: f32,
+    lead: Option<Side>,
 }
 
 impl PhysicalGetUp {
@@ -37,6 +38,7 @@ impl PhysicalGetUp {
             face_up,
             duration: duration.max(0.4),
             t: 0.0,
+            lead: None,
         }
     }
 }
@@ -166,12 +168,24 @@ impl Behaviour for PhysicalGetUp {
                 out.joint_weighted(hand, JointTarget::World(hr), 1.4, 1.2, priority::BALANCE, push_env.max(0.1));
 
                 // Stage 2: arm push-off VirtualForce lifting chest off the ground!
-                if u >= 0.22 && (s.touching(hand) || s.touching(lower)) {
+                if u >= 0.22 && (s.supported[hand.index()] || s.supported[lower.index()]) {
                     let lift_ramp = smootherstep((u - 0.22) / 0.20) * (1.0 - smootherstep((u - 0.54) / 0.16));
-                    let mg = s.total_mass * s.g.max(9.81);
+                    let mg = s.total_mass * s.g;
+                    let relief = ctx.neuro.relief(Limb::arm(side));
+                    let effort = 1.0 - 0.60 * relief;
+                    // Let the other planted arm take up to half the shortfall.
+                    // Never ask a lone or equally tired arm to work harder.
+                    let other = side.opposite();
+                    let transfer = if s.supported[PuppetPart::hand(other).index()]
+                        || s.supported[PuppetPart::lower_arm(other).index()]
+                    {
+                        0.30 * (ctx.neuro.relief(Limb::arm(other)) - relief).max(0.0)
+                    } else {
+                        0.0
+                    };
                     out.virtual_forces.push(VirtualForce::arm(
                         side,
-                        ground_n * (0.28 * mg * lift_ramp),
+                        ground_n * (0.28 * mg * lift_ramp * (effort + transfer)),
                         Vec3::ZERO,
                         shoulder,
                         0.45,
@@ -186,14 +200,22 @@ impl Behaviour for PhysicalGetUp {
 
         if u < 0.76 {
             let tuck_env = smootherstep(u / 0.22) * (1.0 - smootherstep((u - 0.55) / 0.21));
-            // Left leg tucks deeper into a lunge plant; right leg trails slightly for asymmetric realism.
+            // Choose once. Never swap the lead knee halfway through the rise.
+            let lead = *self.lead.get_or_insert_with(|| {
+                let relief = ctx.neuro.relief(Limb::LeftLeg) - ctx.neuro.relief(Limb::RightLeg);
+                if relief > 0.04 || (relief.abs() <= 0.04 && s.foot_load[1] > 0.60) {
+                    Side::Right
+                } else {
+                    Side::Left
+                }
+            });
             for (side, hip_flex, knee_flex) in [
-                (Side::Left, 1.05 * tuck_env, 1.45 * tuck_env),
-                (Side::Right, 0.70 * tuck_env, 1.15 * tuck_env),
+                (lead, 1.05 * tuck_env, 1.45 * tuck_env),
+                (lead.opposite(), 0.70 * tuck_env, 1.15 * tuck_env),
             ] {
                 let thigh = PuppetPart::thigh(side);
                 let calf = PuppetPart::calf(side);
-                let tq = Quat::from_axis_angle(pitch_axis, -hip_flex) * ctx.targets.local[thigh.index()];
+                let tq = Quat::from_axis_angle(pitch_axis, hip_flex) * ctx.targets.local[thigh.index()];
                 let calf_rig = rig.part(calf);
                 let hinge = calf_rig.axis_local.cross(-calf_rig.forward_local).normalize_or(Vec3::NEG_X);
                 let cq = Quat::from_axis_angle(hinge, knee_flex) * ctx.targets.local[calf.index()];

@@ -219,7 +219,9 @@ fn build_bridges(
     mut standard: ResMut<Assets<StandardMaterial>>,
     bridges: Query<(Entity, &BridgeSpec, Option<&Name>, &GlobalTransform)>,
     parts: Query<(Entity, &ChildOf), With<BridgePart>>,
+    dynamic: Option<Res<bevy_ext_fence::DynamicRopes>>,
 ) {
+    let dynamic = dynamic.is_some_and(|d| d.0);
     let defaults = settings_of(&settings);
     for _ in 0..defaults.batch.max(1) {
         let Some(entity) = queue.pop(entities) else {
@@ -266,7 +268,16 @@ fn build_bridges(
             };
             handles = [Some(primary), Some(secondary), None];
         }
-        for (slot, surface) in mesh::build_with(&bridge.pieces, &style.surface()) {
+        let surface_style = style.surface();
+        let drawn = bevy_ext_fence::RopeLines::publish(
+            &mut commands,
+            entity,
+            dynamic,
+            &bridge.pieces,
+            &handles,
+            surface_style.tile_m,
+        );
+        for (slot, surface) in mesh::build_with(&drawn, &surface_style) {
             let label = match slot {
                 Slot::Primary => "madeira",
                 Slot::Secondary => "cordas",
@@ -331,7 +342,7 @@ fn forget_bridges(
     for entity in &gone {
         if built.contains(*entity) {
             let mut target = commands.entity(*entity);
-            target.remove::<BridgeBuilt>();
+            target.remove::<(BridgeBuilt, bevy_ext_fence::RopeLines)>();
             #[cfg(feature = "physics")]
             {
                 target.remove::<(avian3d::prelude::Collider, BridgeCollider)>();
@@ -370,7 +381,8 @@ fn yaw_of(direction: Vec3) -> Quat {
 /// moldura que as peças do layout usam (`side`, `tangent`, `normal`).
 fn deck_rotation(chord: Vec3) -> Quat {
     let flat = Vec3::new(chord.x, 0.0, chord.z).normalize_or(Vec3::X);
-    yaw_of(flat) * Quat::from_rotation_z(chord.y.asin())
+    // O arredondamento de `chord / length` pode passar de 1: `asin` daria NaN.
+    yaw_of(flat) * Quat::from_rotation_z(chord.y.clamp(-1.0, 1.0).asin())
 }
 
 /// As caixas do colisor: posição, rotação e tamanho completo de cada uma.

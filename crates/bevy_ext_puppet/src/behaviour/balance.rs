@@ -61,6 +61,10 @@ pub struct BodyBalance {
     airborne: f32,
     unbalanced: f32,
     trip_boost: f32,
+    /// Blend toward proximal control on a short base of support.
+    hip_strategy: f32,
+    /// A buckled leg cannot take a coordinated extension during this recovery.
+    buckled: bool,
 }
 
 impl Default for BodyBalance {
@@ -80,6 +84,8 @@ impl Default for BodyBalance {
             airborne: 0.0,
             unbalanced: 0.0,
             trip_boost: 0.0,
+            hip_strategy: 0.0,
+            buckled: false,
         }
     }
 }
@@ -94,6 +100,44 @@ impl BodyBalance {
 
     pub fn is_stepping(&self) -> bool {
         matches!(self.phase, Phase::Swing { .. })
+    }
+
+    /// The same stance can be broad across the feet but very short
+    /// fore-aft. Measure span along the disturbance, in the gravity plane.
+    fn adapt_support(&mut self, ctx: &BehaviourCtx) {
+        let s = ctx.sense;
+        let velocity = s.flat(s.com_vel);
+        let speed = velocity.length();
+        let mut target = 0.0;
+        if s.feet_down() > 0 && !s.support.is_empty() && speed > 0.10 {
+            let dir = velocity / speed;
+            let mut min = f32::INFINITY;
+            let mut max = f32::NEG_INFINITY;
+            for p in &s.support {
+                let x = (*p - s.support_centre).dot(dir);
+                min = min.min(x);
+                max = max.max(x);
+            }
+            let span = (max - min) / ctx.rig.height.max(0.1);
+            target = smooth((0.10 - span) / 0.07) * smooth((speed - 0.10) / 0.25);
+        }
+        self.hip_strategy += (target - self.hip_strategy) * (1.0 - (-ctx.dt / 0.085).exp());
+    }
+
+    /// Unload a hurt leg gradually, only as far as the other foot
+    /// can accept weight. Feeding pressure back as a continuous target
+    /// would amplify the sway that the geometric controller is damping.
+    fn support_share(ctx: &BehaviourCtx, side: Side) -> f32 {
+        let s = ctx.sense;
+        let com = s.flat(s.com);
+        let other = side.opposite();
+        let ds = s.flat(ctx.pos(PuppetPart::foot(side))).distance(com);
+        let d_other = s.flat(ctx.pos(PuppetPart::foot(other))).distance(com);
+        let share = if ds + d_other > 1e-3 { d_other / (ds + d_other) } else { 0.5 };
+        let relief = ctx.neuro.relief(Limb::leg(other)) - ctx.neuro.relief(Limb::leg(side));
+        let sound = if relief > 0.0 { side } else { other };
+        let capacity = s.foot_load[sound.index()].sqrt() * s.foot_plant_quality(sound);
+        (share + 0.25 * relief * capacity).clamp(0.25, 0.75)
     }
 
     /// Geometrically reachable pelvis height given the current foot spread and
@@ -249,7 +293,6 @@ impl BodyBalance {
         }
 
         let m = s.total_mass;
-        let n = stance_legs.len() as f32;
         let up = s.up;
         let settling = matches!(self.phase, Phase::Settle { .. });
         let double_stance = stance_legs.len() == 2;
@@ -288,22 +331,14 @@ impl BodyBalance {
 
         let total_force = f_horiz + f_vert;
         for side in stance_legs {
-            let share = if double_stance {
-                let d_self = (s.flat(ctx.pos(PuppetPart::foot(side))) - com_flat).length();
-                let d_other =
-                    (s.flat(ctx.pos(PuppetPart::foot(side.opposite()))) - com_flat).length();
-                let sum = (d_self + d_other).max(1e-3);
-                (d_other / sum).clamp(0.25, 0.75)
-            } else {
-                1.0 / n
-            };
+            let share = if double_stance { Self::support_share(ctx, side) } else { 1.0 };
             let hip_pos = ctx.pos(PuppetPart::thigh(side));
             out.virtual_forces.push(VirtualForce::leg(
                 side,
                 total_force * share,
                 tau_am * share,
                 hip_pos,
-                if double_stance { 0.85 } else { 0.55 },
+                (if double_stance { 0.85 } else { 0.55 }) * (1.0 - 0.45 * self.hip_strategy),
             ));
         }
     }
@@ -319,11 +354,13 @@ impl BodyBalance {
         let speed = v_h.length();
 
         // 1. Hip/spine flywheel lunge into disturbance when capture margin is positive.
-        if speed > 0.22 && s.capture_margin > -0.02 * rig.height && self.lean.length_squared() < 1e-4 {
+        let hip = if s.feet_down() > 0 { self.hip_strategy } else { 0.0 };
+        let threshold = 0.22 - 0.10 * hip;
+        if speed > threshold && s.capture_margin > -0.02 * rig.height && self.lean.length_squared() < 1e-4 {
             let push_dir = v_h / speed;
             let pitch_axis = up.cross(push_dir).normalize_or_zero();
             if pitch_axis.length_squared() > 0.5 {
-                let lunge = ((speed - 0.22) * 0.24).clamp(0.0, 0.26) * self.strength;
+                let lunge = ((speed - threshold) * (0.24 + 0.12 * hip)).clamp(0.0, 0.26) * self.strength;
                 for (part, frac) in [
                     (PuppetPart::SpineLower, 0.45),
                     (PuppetPart::SpineUpper, 0.55),
@@ -411,6 +448,14 @@ impl BodyBalance {
             let mut hip = ctx.pos(thigh);
             if !swing {
                 hip += s.up * (want_pelvis_h - s.pelvis_height).clamp(-0.04, 0.025);
+                if s.foot_down(side) && !self.buckled {
+                    // Do not let stance IK chase a collapsing knee. Recruit
+                    // extension only with a planted foot and an upright trunk.
+                    let height = s.pelvis_height / rig.pelvis_height.max(0.1);
+                    let crouch = smooth((0.86 - height) / 0.14);
+                    let upright = 1.0 - smooth((s.trunk_tilt - 0.25) / 0.35);
+                    hip += s.up * (l1 + l2) * (0.10 * crouch * upright);
+                }
                 // In double stance, bias the target hip gently toward the support
                 // centre and against horizontal velocity so rising from a deep
                 // recovery crouch straightens cleanly over the base instead of
@@ -515,6 +560,12 @@ impl Behaviour for BodyBalance {
         let dt = ctx.dt;
         let h = rig.height;
         let max_steps = self.max_steps.unwrap_or(ctx.config.max_steps);
+        // Use the previous tick's motor output, independent of behaviour
+        // order. Keep the inhibition through this sequence of capture steps.
+        let tone = ctx.neuro.activation[PuppetPart::CalfL.index()]
+            .min(ctx.neuro.activation[PuppetPart::CalfR.index()]);
+        self.buckled |= tone < 0.50 * ctx.config.strength;
+        self.adapt_support(ctx);
         self.trip_boost = (self.trip_boost - dt).max(0.0);
 
         // ---- Failure -------------------------------------------------------
@@ -555,7 +606,10 @@ impl Behaviour for BodyBalance {
 
         // ---- Step decision -------------------------------------------------
         let trigger = if self.steps == 0 {
-            self.step_threshold * h
+            // Open the base sooner for a sideways perturbation, before
+            // the centre of mass travels past the outside edge of the foot.
+            let lateral = s.flat(s.com_vel).normalize_or_zero().dot(s.flat(ctx.right())).abs();
+            self.step_threshold * h * (1.0 - 0.20 * smooth((lateral - 0.60) / 0.30))
         } else {
             (self.step_threshold * 1.15) * h
         };
@@ -648,13 +702,15 @@ impl Behaviour for BodyBalance {
                 self.leg(ctx, out, side, p, Some(u_clamped), swing_fwd_dot, pelvis_goal, want_pelvis_h);
                 swing_side = Some(side);
                 let t = t + dt;
-                let landed = (u >= 0.85 && s.foot_down(side)) || u >= 1.4;
-                self.phase = if landed {
+                let landed = u >= 0.85 && s.foot_down(side);
+                self.phase = if landed || u >= 1.4 {
                     self.steps += 1;
-                    out.signal(PuppetSignal::StepTaken {
-                        side,
-                        point: ctx.pos(foot_p),
-                    });
+                    if landed {
+                        out.signal(PuppetSignal::StepTaken {
+                            side,
+                            point: s.contact_points[foot_p.index()],
+                        });
+                    }
                     Phase::Settle { t: 0.0, duration: 0.22 }
                 } else {
                     Phase::Swing { side, t, duration, from, to }

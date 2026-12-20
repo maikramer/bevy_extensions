@@ -1,0 +1,33 @@
+[package]
+name = "bevy_ext_verlet"
+version.workspace = true
+edition.workspace = true
+description = "Cordas e panos de Verlet para Bevy (port do Verlet Rope 4 e do Godot-Silkload, MIT): pontas presas a entidades, vento, chão e colisores esféricos"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["bevy", "verlet", "rope", "cloth", "gamedev"]
+categories = ["game-development", "simulation"]
+
+[features]
+default = ["terrain"]
+# Chão pelo `TerrainRuntime` (altura do heightfield por partícula). Sem a
+# feature o chão é o recurso `VerletGround` (um plano) ou nenhum.
+terrain = ["dep:bevy_ext_terrain_runtime"]
+
+[dependencies]
+bevy = { workspace = true, features = [
+    "std",
+    "bevy_asset",
+    "bevy_log",
+    "bevy_pbr",
+    "bevy_render",
+    "bevy_mesh",
+    "bevy_color",
+    "bevy_camera",
+] }
+bevy_ext_terrain_runtime = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true

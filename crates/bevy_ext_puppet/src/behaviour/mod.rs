@@ -35,6 +35,7 @@ pub use bump::BumpReaction;
 pub use fall::{BodyWrithe, CatchFall, Relax};
 pub use getup::PhysicalGetUp;
 pub use reactions::{ArmsWindmill, HitKind, HitReaction};
+pub(crate) use reactions::GuardRecoil;
 pub use wound::ReachForWound;
 
 /// Conventional priorities (higher wins a joint).
@@ -192,6 +193,8 @@ pub struct PuppetRequests {
     pub pin_scale: [f32; PART_COUNT],
     /// Physics weight per part requested by behaviours (combined by `max`).
     pub physics_weight: [f32; PART_COUNT],
+    /// The limb yielding to a localized contact while the clip owns locomotion.
+    pub contact_part: Option<PuppetPart>,
     /// Internal torque pairs: `+t` on the first part, `-t` on the second.
     pub torque_pairs: Vec<(PuppetPart, PuppetPart, Vec3)>,
     /// External torques (not paired): balance assistance.
@@ -216,6 +219,7 @@ impl Default for PuppetRequests {
             pins: [0.0; PART_COUNT],
             pin_scale: [1.0; PART_COUNT],
             physics_weight: [0.0; PART_COUNT],
+            contact_part: None,
             torque_pairs: Vec::new(),
             external_torques: Vec::new(),
             virtual_forces: Vec::new(),
@@ -236,6 +240,7 @@ impl PuppetRequests {
         self.pins = [0.0; PART_COUNT];
         self.pin_scale = [1.0; PART_COUNT];
         self.physics_weight = [0.0; PART_COUNT];
+        self.contact_part = None;
         self.torque_pairs.clear();
         self.external_torques.clear();
         self.virtual_forces.clear();
@@ -452,6 +457,13 @@ pub fn run_behaviours(
                 state,
                 dt: sense.dt,
             };
+            if state.mode == crate::state::PuppetMode::Down {
+                // Empty joint requests otherwise default to a full-strength
+                // standing animation, including wrists and ankles.
+                for limb in Limb::ALL {
+                    requests.limb(limb, JointTarget::Current, 0.1, priority::ANIMATION);
+                }
+            }
             behaviours
                 .active
                 .retain_mut(|b| b.update(&ctx, &mut requests) == BehaviourStatus::Running);

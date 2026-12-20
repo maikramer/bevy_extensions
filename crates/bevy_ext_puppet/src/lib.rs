@@ -33,6 +33,7 @@ use bevy::prelude::*;
 
 pub mod behaviour;
 pub mod drive;
+mod effort;
 mod contact;
 #[cfg(feature = "gizmos")]
 pub mod debug;
@@ -58,6 +59,7 @@ pub mod prelude {
         PuppetBehaviours, PuppetRequests, PuppetSignal, ReachForWound, Relax, StaggerFall,
         VirtualChain, VirtualForce, WallBrace, priority,
     };
+    pub use crate::effort::MotorPool;
     pub use crate::lifecycle::{PuppetIdleDismantle, PuppetLifecycleExt};
     pub use crate::neuro::{GazeTarget, PuppetNeuroState, WoundMemory};
     pub use crate::part::{BodyZone, Limb, PuppetPart, Side};
@@ -118,8 +120,8 @@ impl Plugin for PuppetPlugin {
         app.configure_sets(
             PostUpdate,
             (
-                PuppetSystems::Build,
-                PuppetSystems::Capture.after(AnimationSystems),
+                PuppetSystems::Build.after(AnimationSystems),
+                PuppetSystems::Capture,
                 PuppetSystems::WriteBack,
             )
                 .chain()
@@ -156,7 +158,8 @@ impl Plugin for PuppetPlugin {
         );
         app.add_systems(
             schedule,
-            contact::clamp_joint_separation.after(PhysicsSystems::StepSimulation),
+            (contact::clamp_joint_separation, effort::sample_effort)
+                .after(PhysicsSystems::StepSimulation),
         );
         app.add_systems(
             PhysicsSchedule,

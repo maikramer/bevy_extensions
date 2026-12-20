@@ -70,16 +70,18 @@ fn knockback_system(
         (
             Entity,
             &mut Transform,
+            Option<&ChildOf>,
             &mut Knockback,
             Option<&bevy_ext_core::Player>,
         ),
         Without<Corpse>,
     >,
+    parents: Query<&GlobalTransform, Without<Knockback>>,
     mut commands: Commands,
 ) {
     let dt = time.delta_secs();
     let limit = border.as_deref().map(|b| b.radius - b.margin);
-    for (entity, mut transform, mut knockback, player) in &mut knocked {
+    for (entity, mut transform, parent, mut knockback, player) in &mut knocked {
         // O HERÓI é dono do próprio empurrão: o `player_movement` aplica-o no
         // pedido do character controller e decai-o no MESMO passo (integral
         // exata). Decair aqui também deixava a distância dependente da ORDEM
@@ -93,11 +95,19 @@ fn knockback_system(
         // (`dt > 1/k` — soluço, carregamento) o Euler já tinha andado `v·dt`
         // quando zerava a velocidade, ou seja 3× a distância pedida. Assim a
         // distância total é `v₀/k` qualquer que seja o dt.
+        // O terreno e o disco do mundo são MUNDO; o `Transform` é LOCAL. Um
+        // corpo dentro de um grupo (ex.: `city`, y local 0 e y mundo ≈38,7)
+        // era assente com o y do mundo no y local — saltava a altura do pai.
+        // `offset` é o que o pai acrescenta (grupos de cena: translação pura).
+        let offset = parent
+            .and_then(|p| parents.get(p.parent()).ok())
+            .map(GlobalTransform::translation)
+            .unwrap_or(Vec3::ZERO);
         let decay = knockback_decay_factor(dt);
         let travel = knockback_travel_factor(dt);
         let step = knockback.velocity * travel;
-        let mut x = transform.translation.x + step.x;
-        let mut z = transform.translation.z + step.z;
+        let mut x = transform.translation.x + offset.x + step.x;
+        let mut z = transform.translation.z + offset.z + step.z;
         knockback.velocity *= decay;
         if knockback.velocity.length() < KNOCKBACK_EPSILON {
             knockback.velocity = Vec3::ZERO;
@@ -105,7 +115,7 @@ fn knockback_system(
         }
         let in_interior = interior
             .as_deref()
-            .is_some_and(|scene| scene.contains(transform.translation.x, transform.translation.z));
+            .is_some_and(|scene| scene.contains(x - step.x, z - step.z));
         if let Some(limit) = limit.filter(|limit| !in_interior && *limit > 0.0) {
             let dist_sq = x * x + z * z;
             if dist_sq > limit * limit {
@@ -115,10 +125,11 @@ fn knockback_system(
             }
         }
         if let Some(terrain) = terrain.as_deref() {
-            transform.translation.y = ground_near(terrain, x, z, transform.translation.y);
+            let world_y = transform.translation.y + offset.y;
+            transform.translation.y = ground_near(terrain, x, z, world_y) - offset.y;
         }
-        transform.translation.x = x;
-        transform.translation.z = z;
+        transform.translation.x = x - offset.x;
+        transform.translation.z = z - offset.z;
     }
 }
 
@@ -218,6 +229,41 @@ mod tests {
     /// App headless mínima com o plugin (relógio avançado à mão, como em
     /// `ai.rs` — sem TimePlugin o delta real microscópico não estraga os
     /// passos do knockback).
+    /// Grid procedural pequeno (mesmo setup dos testes de `ai.rs`).
+    fn insert_test_terrain(app: &mut App) {
+        use std::sync::Arc;
+        let spec = bevy_ext_terrain_runtime::spec::TerrainSpec {
+            world_size: 128.0,
+            max_height: 40.0,
+            seed: 5,
+            ..bevy_ext_terrain_runtime::spec::TerrainSpec::default()
+        };
+        let map = bevy_ext_terrain_runtime::heightmap::HeightMapU16::procedural(
+            &spec,
+            spec.resolution.max(1) as usize,
+        );
+        let grid = bevy_ext_terrain_runtime::brush::BrushGrid::from_height_map(
+            &map,
+            spec.world_size,
+            spec.max_height,
+            spec.height_smoothing,
+        )
+        .expect("grid builds");
+        app.insert_resource(TerrainRuntime {
+            spec,
+            grid: Arc::new(grid),
+            water: vec![],
+            roads: vec![],
+            // Sem pavimento nos testes (grelha vazia).
+            paving: std::sync::Arc::new(bevy_ext_terrain_runtime::paving::PavingGrid::default()),
+            pads: vec![],
+            voxel: Arc::new(bevy_ext_terrain_runtime::voxel::VoxelField::default()),
+            deltas: std::sync::Arc::new(bevy_ext_terrain_runtime::delta::DeltaGrid::default()),
+            paint: std::sync::Arc::new(bevy_ext_terrain_runtime::paint::PaintGrid::default()),
+            splat_tuning: Default::default(),
+        });
+    }
+
     fn fx_app() -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins.build().disable::<bevy::time::TimePlugin>());
@@ -267,42 +313,12 @@ mod tests {
     /// pedido do character controller e decai-o no mesmo passo).
     #[test]
     fn test_knockback_keeps_player_y_headless() {
-        use std::sync::Arc;
 
         let mut app = fx_app();
         // Grid procedural pequeno (mesmo setup dos testes de `ai.rs`) — sem
         // isto o branch do Y-slam nem corria e o teste não apanhava a
         // regressão.
-        let spec = bevy_ext_terrain_runtime::spec::TerrainSpec {
-            world_size: 128.0,
-            max_height: 40.0,
-            seed: 5,
-            ..bevy_ext_terrain_runtime::spec::TerrainSpec::default()
-        };
-        let map = bevy_ext_terrain_runtime::heightmap::HeightMapU16::procedural(
-            &spec,
-            spec.resolution.max(1) as usize,
-        );
-        let grid = bevy_ext_terrain_runtime::brush::BrushGrid::from_height_map(
-            &map,
-            spec.world_size,
-            spec.max_height,
-            spec.height_smoothing,
-        )
-        .expect("grid builds");
-        app.insert_resource(TerrainRuntime {
-            spec,
-            grid: Arc::new(grid),
-            water: vec![],
-            roads: vec![],
-            // Sem pavimento nos testes (grelha vazia).
-            paving: std::sync::Arc::new(bevy_ext_terrain_runtime::paving::PavingGrid::default()),
-            pads: vec![],
-            voxel: Arc::new(bevy_ext_terrain_runtime::voxel::VoxelField::default()),
-            deltas: std::sync::Arc::new(bevy_ext_terrain_runtime::delta::DeltaGrid::default()),
-            paint: std::sync::Arc::new(bevy_ext_terrain_runtime::paint::PaintGrid::default()),
-            splat_tuning: Default::default(),
-        });
+        insert_test_terrain(&mut app);
 
         let hero = app
             .world_mut()
@@ -352,6 +368,54 @@ mod tests {
             "não-player assenta na superfície: {} vs {ground}",
             prop_t.y
         );
+    }
+
+    /// Um corpo dentro de um grupo (y local 0, o pai a 30 m): assenta na
+    /// superfície do MUNDO. Antes o y do mundo ia para o y local e o corpo
+    /// saltava a altura do pai.
+    #[test]
+    fn test_knockback_of_a_parented_body_lands_in_world_space() {
+        let mut app = fx_app();
+        insert_test_terrain(&mut app);
+        let parent_at = Vec3::new(4.0, 30.0, 6.0);
+        let group = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(parent_at),
+                GlobalTransform::from_translation(parent_at),
+            ))
+            .id();
+        let body = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(6.0, 0.0, 4.0),
+                Knockback {
+                    velocity: Vec3::X * 2.0,
+                },
+                ChildOf(group),
+            ))
+            .id();
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(100));
+        app.update();
+        let local = app.world().get::<Transform>(body).unwrap().translation;
+        let world = local + parent_at;
+        let ground = app
+            .world()
+            .resource::<TerrainRuntime>()
+            .surface_below(world.x, world.z, world.y + bevy_ext_core::GROUND_PROBE)
+            .unwrap_or_else(|| {
+                app.world()
+                    .resource::<TerrainRuntime>()
+                    .sample_mesh_surface(world.x, world.z)
+            });
+        assert!(
+            (world.y - ground).abs() < 1e-3,
+            "assenta no chão do mundo: y mundo {} vs chão {ground} (local {local:?})",
+            world.y
+        );
+        assert!(world.x > 10.0, "andou em X: {world:?}");
     }
 
     /// R2-G5b: o deslocamento do knockback é clampado ao disco do

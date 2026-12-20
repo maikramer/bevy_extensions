@@ -4,7 +4,8 @@
 
 use bevy::prelude::*;
 
-use crate::part::{PART_COUNT, PuppetPart};
+use crate::effort::MotorPool;
+use crate::part::{BodyZone, Limb, PART_COUNT, PuppetPart};
 
 /// Recorded anatomical impact point for pain clutching (`ReachForWound`) and
 /// ground restlessness (`BodyWrithe`).
@@ -38,9 +39,14 @@ pub struct PuppetNeuroState {
     /// Filtered muscle activation `[0, 1]` per joint (models finite neuromuscular
     /// rise time and rapid reflexive inhibition on impact).
     pub activation: [f32; PART_COUNT],
+    /// Measured local exertion, independent of impact history.
+    pub motor: [MotorPool; Limb::ALL.len()],
     /// Short-term balance/stagger fatigue `[0, 1]`: builds over prolonged staggers
     /// and heavy impacts, slightly softening balance precision until calm.
     pub fatigue: f32,
+    /// Short-lived reluctance to bear load on each limb, independent of
+    /// the last wound used for the hand target. No persistent damage.
+    pub guarding: [f32; Limb::ALL.len()],
     /// Accumulated hit/slam trauma `[0, 1]`: allows consecutive blows to compound
     /// organically from flinch → stagger → knockdown.
     pub trauma: f32,
@@ -60,7 +66,9 @@ impl Default for PuppetNeuroState {
     fn default() -> Self {
         Self {
             activation: [1.0; PART_COUNT],
+            motor: [MotorPool::default(); Limb::ALL.len()],
             fatigue: 0.0,
+            guarding: [0.0; Limb::ALL.len()],
             trauma: 0.0,
             hit_combo: 0,
             last_hit_time: -10.0,
@@ -72,6 +80,20 @@ impl Default for PuppetNeuroState {
 }
 
 impl PuppetNeuroState {
+    /// Guarding dominates. With no wound, a tired limb still yields some load.
+    pub fn relief(&self, limb: Limb) -> f32 {
+        let i = limb as usize;
+        let loss = 1.0 - self.motor[i].torque_scale();
+        self.guarding[i] + (1.0 - self.guarding[i]) * (2.0 * loss)
+    }
+
+    /// Let prolonged physical effort carry over into the resting breath.
+    /// The mean prevents a single arm movement from driving the whole chest.
+    pub fn breathing_effort(&self) -> f32 {
+        let local = self.motor.iter().map(|p| p.fatigued()).sum::<f32>() / self.motor.len() as f32;
+        self.fatigue + (1.0 - self.fatigue) * local
+    }
+
     /// Records an incoming hit, compounding `trauma` and updating `wound` memory.
     /// Returns the effective stacked trauma after this hit.
     pub fn record_hit(
@@ -95,6 +117,10 @@ impl PuppetNeuroState {
         self.fatigue = (self.fatigue + sev * 0.18).clamp(0.0, 1.0);
 
         if sev >= 0.18 {
+            if !matches!(part.zone(), BodyZone::Head | BodyZone::Pelvis) {
+                let local = &mut self.guarding[part.limb() as usize];
+                *local += (1.0 - *local) * sev;
+            }
             self.wound = Some(WoundMemory {
                 part,
                 local_point,
@@ -108,7 +134,7 @@ impl PuppetNeuroState {
 
     /// Sets or upgrades the active gaze target if it has >= priority (or the current expired).
     pub fn set_gaze(&mut self, point: Vec3, priority: i32, duration: f32, now: f32) {
-        if !point.is_finite() || duration <= 0.0 {
+        if !point.is_finite() || !(duration > 0.0) {
             return;
         }
         let replace = match self.gaze {
@@ -141,6 +167,13 @@ impl PuppetNeuroState {
             }
         }
         self.fatigue *= (-dt / fatigue_tau).exp();
+        let recovery = (-dt / if is_calm { 0.9 } else { 3.0 }).exp();
+        for local in &mut self.guarding {
+            *local *= recovery;
+            if *local < 0.001 {
+                *local = 0.0;
+            }
+        }
         if self.fatigue < 1e-3 {
             self.fatigue = 0.0;
         }
@@ -175,5 +208,22 @@ impl PuppetNeuroState {
         let next = cur + (goal - cur) * alpha;
         self.activation[i] = next;
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Uma duração NaN (um `0/0` no Lua) deixava `expires_at = NaN`: o olhar
+    /// nunca ficava ativo e, como `now >= NaN` é sempre falso, bloqueava os
+    /// olhares de prioridade menor para sempre.
+    #[test]
+    fn gaze_with_nan_duration_is_ignored() {
+        let mut neuro = PuppetNeuroState::default();
+        neuro.set_gaze(Vec3::X, 5, f32::NAN, 0.0);
+        assert!(neuro.gaze.is_none());
+        neuro.set_gaze(Vec3::Y, 1, 1.0, 0.0);
+        assert_eq!(neuro.active_gaze(0.5), Some(Vec3::Y));
     }
 }

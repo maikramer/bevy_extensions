@@ -17,11 +17,11 @@
 use bevy::prelude::*;
 
 use bevy_skeleton_modifiers::{
-    BoneRest, ModifierCommon, SkeletonModifierSystems, SkeletonModifiersPlugin, TwoBoneIk,
+    BoneRest, SkeletonModifierSystems, SkeletonModifiersPlugin, TwoBoneIk,
 };
 // O jogo (crate `vael`) monta cadeias de mola por conteúdo (crina dos lobos);
 // re-exportar para não exigir a dep directa do fork a jusante.
-pub use bevy_skeleton_modifiers::SpringBoneChain;
+pub use bevy_skeleton_modifiers::{ModifierCommon, SpringBoneChain};
 
 // Contrato de animação congelado no `bevy_ext_core` (TypePath `viber::animation`).
 use bevy_ext_core::animation::{AnimState, CharacterAnimator, FrozenAnimation};
@@ -211,7 +211,7 @@ pub fn jaw_pitch(envelope: f32) -> f32 {
     -0.35 * envelope.clamp(0.0, 1.0)
 }
 
-fn walk_bones(
+pub(crate) fn walk_bones(
     root: Entity,
     children: &Query<&Children>,
     names: &Query<&Name>,
@@ -245,7 +245,7 @@ pub(crate) struct CachedFootIkBones {
 /// frame: a bacia subia e descia com o clip mas as pernas ficavam na pose de
 /// repouso (pés colados, sem passada). Compor os locais atuais é o que deixa o
 /// IK ver a pose que o clip acabou de escrever.
-fn current_global<F: bevy::ecs::query::QueryFilter>(
+pub(crate) fn current_global<F: bevy::ecs::query::QueryFilter>(
     entity: Entity,
     locals: &Query<(&Transform, Option<&ChildOf>), F>,
     globals: &Query<&GlobalTransform>,
@@ -657,6 +657,11 @@ pub struct FootIkRigs {
     pub legs: [FootIkLeg; 2],
 }
 
+/// O jogo usa as cadeias de `FootIkRigs` com um controlador próprio.
+/// O binding e a troca de LOD continuam na engine, sem resolver a perna duas vezes.
+#[derive(Component, Default)]
+pub struct ExternalFootIk;
+
 /// Marca a entidade alvo de uma perna (para o driver não tocar noutro
 /// `Transform` por engano).
 #[derive(Component)]
@@ -818,7 +823,7 @@ const FOOT_IK_MAX_DISTANCE: f32 = 40.0;
 /// do clip passa limpa.
 #[allow(clippy::too_many_arguments)]
 fn foot_ik_target_system(
-    rigs: Query<(Entity, &FootIkRigs)>,
+    rigs: Query<(Entity, &FootIkRigs, Has<ExternalFootIk>)>,
     animators: Query<&CharacterAnimator>,
     mut commons: Query<&mut ModifierCommon, With<TwoBoneIk>>,
     mut targets: Query<&mut Transform, With<FootIkTarget>>,
@@ -845,20 +850,20 @@ fn foot_ik_target_system(
     // Sem terreno (cenas sem mundo): IK todo desligado — o comportamento de
     // `foot_ik_system` (return cedo).
     let Some(terrain) = terrain.as_deref() else {
-        for (_, rig) in &rigs {
+        for (_, rig, _) in &rigs {
             for leg in rig.legs {
-                if let Ok(mut common) = commons.get_mut(leg.owner) {
+                if let Ok(mut common) = commons.get_mut(leg.owner) && common.active {
                     common.active = false;
                 }
             }
         }
         return;
     };
-    for (entity, rig) in &rigs {
+    for (entity, rig, external) in &rigs {
         // Peso: animator da engine dá o estado de locomoção (e o corte de
         // congelados); rigs cedidos ao Jackdaw ficam a 1.0 (estão sempre
         // próximos — a cull por distância é da engine).
-        let weight = match animators.get(rig.root) {
+        let weight = match animators.get(entity) {
             Ok(animator) => {
                 if frozen.get(animator.player).unwrap_or(false) {
                     0.0
@@ -883,7 +888,7 @@ fn foot_ik_target_system(
                 g.translation().distance_squared(eye) > FOOT_IK_MAX_DISTANCE * FOOT_IK_MAX_DISTANCE
             })
         });
-        if weight <= 0.0 || far {
+        if external || weight <= 0.0 || far {
             for leg in &rig.legs {
                 // Só escrever quando muda: o `get_mut` incondicional marcava
                 // o `ModifierCommon` como mudado em todos os rigs, todos os
@@ -971,7 +976,7 @@ fn foot_ik_target_system(
                     tf.rotation = Quat::IDENTITY;
                 }
             }
-            if commons.get(leg.owner).is_ok_and(|c| !c.active) {
+            if commons.get(leg.owner).is_ok_and(|c| !c.active || c.influence != weight) {
                 set_active(&mut commons, leg, true);
             }
         }
@@ -1043,7 +1048,6 @@ fn head_look_bind_system(
 #[allow(clippy::too_many_arguments)]
 fn head_look_system(
     looks: Query<(
-        Entity,
         &HeadLookAt,
         &HeadLookBound,
         Option<&CharacterAnimator>,
@@ -1057,7 +1061,7 @@ fn head_look_system(
     frozen: Query<Has<FrozenAnimation>>,
 ) {
     let _probe = bevy_ext_core::perf_probe::Probe::new("ik.head_look");
-    for (entity, look, bound, animator) in &looks {
+    for (look, bound, animator) in &looks {
         if look.weight <= 0.0 {
             continue;
         }
@@ -1121,10 +1125,16 @@ impl Plugin for IkPlugin {
             // de alvos corre antes dela; os offsets/jaw continuam a correr
             // depois (por cima da pose resolvida, como antes).
             app.add_plugins(SkeletonModifiersPlugin)
-                .add_systems(Update, foot_ik_bind_system)
+                .add_systems(
+                    Update,
+                    (foot_ik_bind_system, crate::quadruped::quadruped_bind_system),
+                )
                 .add_systems(
                     PostUpdate,
-                    foot_ik_target_system
+                    (
+                        foot_ik_target_system,
+                        crate::quadruped::quadruped_target_system,
+                    )
                         .after(bevy::app::AnimationSystems)
                         .before(SkeletonModifierSystems),
                 )

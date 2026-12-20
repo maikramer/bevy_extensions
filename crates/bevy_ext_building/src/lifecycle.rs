@@ -69,6 +69,31 @@ pub enum BuildingCommand {
     AdvanceDays { days: f32 },
 }
 
+impl BuildingCommand {
+    /// `false` quando um número do comando é NaN/infinito (um `0/0` num
+    /// script). O `clamp` deixa o NaN passar e `(x + NaN).min(max)` dá `max`:
+    /// um `TearRoof` assim arruinava o edifício inteiro, e o estado NaN/inf ia
+    /// para o save como `null`, que já não volta a ler.
+    pub fn is_finite(&self) -> bool {
+        match self {
+            Self::Ignite { intensity: v, .. }
+            | Self::Heat { amount: v, .. }
+            | Self::Extinguish { amount: v, .. }
+            | Self::Repair { amount: v, .. }
+            | Self::SetRuin { ruin: v, .. }
+            | Self::SetVines { vines: v, .. }
+            | Self::AdvanceDays { days: v } => v.is_finite(),
+            Self::Damage {
+                amount, impulse, ..
+            } => amount.is_finite() && impulse.is_finite(),
+            Self::TearRoof {
+                amount, wind_dir, ..
+            } => amount.is_finite() && wind_dir.is_finite(),
+            Self::DetachPart { impulse, .. } => impulse.is_finite(),
+        }
+    }
+}
+
 /// Evento emitido sempre que uma peça do edifício se desprende e cai.
 #[derive(Message, Clone, Debug)]
 pub struct BuildingDetachEvent {
@@ -323,8 +348,13 @@ pub fn step_building_with_biome(
     collect_threshold_detaches(entity, state, envelope, wind_impulse, &mut out.detaches);
 
     // 7. Rasgão de telhado relevante (para atualizar tampas de neve e abrigo do chão).
+    // Também a cada décimo perdido: a perda gradual (fogo, rajadas, idade) é
+    // de milésimas por passo — nunca chegava aos 0,06 de uma vez e, abaixo de
+    // 0,85, a tampa de neve e o abrigo nunca mais eram refeitos enquanto o
+    // telhado ardia até zero.
     if (old_roof - state.roof_integrity) >= 0.06
         || (old_roof >= 0.85 && state.roof_integrity < 0.85)
+        || roof_band(state.roof_integrity) < roof_band(old_roof)
     {
         out.roof_breached = Some(BuildingRoofBreachedEvent {
             building: entity,
@@ -354,6 +384,12 @@ pub fn step_building_with_biome(
     out
 }
 
+/// Décimo de integridade do telhado (0..=10) — para emitir o rasgão a cada
+/// décimo perdido, mesmo quando a perda chega em passos ínfimos.
+fn roof_band(integrity: f32) -> i32 {
+    (integrity.clamp(0.0, 1.0) * 10.0).ceil() as i32
+}
+
 /// Aplica um comando explícito sobre um edifício e devolve os eventos gerados.
 pub fn apply_command(
     entity: Entity,
@@ -363,6 +399,9 @@ pub fn apply_command(
     cmd: &BuildingCommand,
 ) -> StepOutcome {
     let mut out = StepOutcome::default();
+    if !cmd.is_finite() {
+        return out;
+    }
     let old_stage = state.stage;
     let old_roof = state.roof_integrity;
 

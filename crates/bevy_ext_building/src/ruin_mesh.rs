@@ -42,6 +42,18 @@ pub fn build_ruin_meshes(
     params: RuinMeshParams,
     seed: u64,
 ) -> RuinMeshSet {
+    build_ruin_meshes_on(envelope, params, seed, |_| Some(envelope.base_y))
+}
+
+/// Cota local sob cada peça solta. `None` omite a peça sem alterar o sorteio
+/// das seguintes (por exemplo, junto a um precipício).
+#[must_use]
+pub fn build_ruin_meshes_on(
+    envelope: &BuildingEnvelope,
+    params: RuinMeshParams,
+    seed: u64,
+    ground: impl Fn(Vec2) -> Option<f32>,
+) -> RuinMeshSet {
     let mut set = RuinMeshSet::default();
     let ruin = params.ruin.clamp(0.0, 1.0);
     let roof_loss = (1.0 - params.roof_integrity).clamp(0.0, 1.0);
@@ -76,9 +88,8 @@ pub fn build_ruin_meshes(
     // - Flat (muralhas largas, terraços): ameias quebradas e lajes deslocadas.
     //   Nunca gerar blocos suspensos em cilindros (obeliscos, pilares, menires,
     //   mojões) nem em estruturas estreitas ou afuniladas onde a AABB excede o topo.
-    let supports_flat_parapet = envelope.shape == EnvelopeShape::Box
-        && envelope.half_x >= 1.5
-        && envelope.half_z >= 1.5;
+    let supports_flat_parapet =
+        envelope.shape == EnvelopeShape::Box && envelope.half_x >= 1.5 && envelope.half_z >= 1.5;
     if roof_loss >= 0.08 && envelope.roof_kind == RoofKind::Flat && supports_flat_parapet {
         let parapet_breaks = ((roof_loss * 10.0).ceil() as usize).clamp(2, 12);
         for _ in 0..parapet_breaks {
@@ -184,8 +195,7 @@ pub fn build_ruin_meshes(
     // pilares, menires, arcos) usam apenas o entulho assente na base (secção 3)
     // para nunca deixar tijolos a flutuar fora da silhueta.
     let supports_wall_chips = envelope.shape == EnvelopeShape::Box
-        && (envelope.roof_height > 0.25
-            || (envelope.half_x >= 1.8 && envelope.half_z >= 1.8));
+        && (envelope.roof_height > 0.25 || (envelope.half_x >= 1.8 && envelope.half_z >= 1.8));
     if ruin >= 0.20 && supports_wall_chips {
         let chunks = ((ruin * 14.0).round() as usize).clamp(2, 16);
         for _ in 0..chunks {
@@ -231,7 +241,7 @@ pub fn build_ruin_meshes(
             );
             let pos = if envelope.shape == EnvelopeShape::Cylinder {
                 let theta = rng.range(0.0, std::f32::consts::TAU);
-                envelope.cylinder_point(theta, sz.y * 0.42, dist).0
+                envelope.cylinder_point(theta, 0.0, dist).0
             } else {
                 let face = WallFace::ALL[(rng.next_u64() as usize) % 4];
                 let span = envelope.face_half_span(face);
@@ -240,7 +250,7 @@ pub fn build_ruin_meshes(
                 if ruin < 0.75 && envelope.inside_opening(face, u, 0.5, 0.45) {
                     continue;
                 }
-                envelope.wall_point(face, u, sz.y * 0.42, dist)
+                envelope.wall_point(face, u, 0.0, dist)
             };
             let rot = Quat::from_euler(
                 EulerRot::XYZ,
@@ -248,23 +258,28 @@ pub fn build_ruin_meshes(
                 rng.range(0.0, std::f32::consts::TAU),
                 rng.signed() * 0.38,
             );
-            if rng.next_f32() < 0.35 {
-                set.roof.push_box(
-                    pos,
-                    rot,
+            let tile = rng.next_f32() < 0.35;
+            let tint = rng.next_f32();
+            let Some(y) = ground(pos.xz()) else { continue };
+            let (surface, size, color, uv) = if tile {
+                (
+                    &mut set.roof,
                     Vec3::new(0.36, 0.05, 0.42),
-                    lerp_rgb(roof_rgb, [0.30, 0.30, 0.28], rng.next_f32() * 0.3),
+                    lerp_rgb(roof_rgb, [0.30, 0.30, 0.28], tint * 0.3),
                     1.2,
-                );
+                )
             } else {
-                set.stone.push_box(
-                    pos,
-                    rot,
+                (
+                    &mut set.stone,
                     sz,
-                    lerp_rgb(stone_rgb, [0.24, 0.21, 0.18], rng.next_f32() * 0.4),
+                    lerp_rgb(stone_rgb, [0.24, 0.21, 0.18], tint * 0.4),
                     1.4,
-                );
-            }
+                )
+            };
+            // A telha é mais fina do que o tijolo. Enterrar parte da sua
+            // própria espessura mesmo numa base plana.
+            let center = Vec3::new(pos.x, y + size.y * 0.30, pos.z);
+            surface.push_box(center, rot, size, color, uv);
         }
 
         // Vigas caídas encostadas à base quando o telhado já sofreu bastante.
@@ -281,7 +296,11 @@ pub fn build_ruin_meshes(
                     rng.range(0.10, 0.65),
                     rng.range(0.25, 1.15),
                 );
-                set.wood.push_beam(a, b, 0.16, 0.18, wood_rgb, 0.8);
+                if let (Some(ya), Some(yb)) = (ground(a.xz()), ground(b.xz())) {
+                    let a = Vec3::new(a.x, ya + 0.04, a.z);
+                    let b = Vec3::new(b.x, yb + 0.04, b.z);
+                    set.wood.push_beam(a, b, 0.16, 0.18, wood_rgb, 0.8);
+                }
             }
         }
     }

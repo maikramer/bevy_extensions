@@ -30,6 +30,7 @@ members = [
     "crates/bevy_ext_physics",
     "crates/bevy_ext_engine",
     "crates/bevy_ext_puppet",
+    "crates/bevy_ext_verlet",
 ]
 # Standalone (fora do workspace): o plugin Jackdaw WIP. (O scene_runtime foi
 # apagado a 2026-11-15: órfão, zero consumidores — ver DELETE-MONOLITH.md no
@@ -44,6 +45,7 @@ exclude = [
     "vendor/bevy_grass",
     "vendor/bevy_flora",
     "vendor/bevy_audionimbus",
+    "vendor/bevy_elements",
     "vendor/noetic",
 ]
 resolver = "3"
@@ -88,6 +90,7 @@ bevy_ext_building = { version = "0.1.0", path = "crates/bevy_ext_building" }
 bevy_ext_physics = { version = "0.1.0", path = "crates/bevy_ext_physics" }
 bevy_ext_engine = { version = "0.1.0", path = "crates/bevy_ext_engine" }
 bevy_ext_puppet = { version = "0.1.0", path = "crates/bevy_ext_puppet" }
+bevy_ext_verlet = { version = "0.1.0", path = "crates/bevy_ext_verlet" }
 # Linha do Vael/monólito (bevy 0.20); todos os crates da família já são
 # Avian — o Rapier saiu do workspace por inteiro.
 avian3d = "0.8"
@@ -134,3 +137,7 @@ rerecast = { path = "vendor/rerecast" }
 # orçamento, e o Steam Audio continua a contá-las até ao limite
 # (`vendor/bevy_audionimbus/VAEL_PATCH.md`). A mesma tabela está na raiz do Vael.
 bevy_audionimbus = { path = "vendor/bevy_audionimbus" }
+# O `bevy_elements` 0.8.1 ganhou a escala de jogo do luar e do céu nocturno
+# (`vendor/bevy_elements/VAEL_PATCH.md`). A mesma tabela está na raiz do Vael;
+# por enquanto só o jogo o usa.
+bevy_elements = { path = "vendor/bevy_elements" }

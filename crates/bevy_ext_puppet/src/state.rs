@@ -34,7 +34,7 @@ use crate::behaviour::{
 };
 use crate::ik::smooth;
 use crate::neuro::PuppetNeuroState;
-use crate::part::{BodyZone, PART_COUNT, PuppetPart, Side};
+use crate::part::{BodyZone, PART_COUNT, PartShape, PuppetPart, Side};
 use crate::pose::{PuppetBlend, PuppetTargets};
 use crate::rig::{PuppetConfig, PuppetRig};
 use crate::sense::PuppetSense;
@@ -69,6 +69,7 @@ pub struct PuppetState {
     /// Lying face up when the last get-up started.
     pub face_up: bool,
     stillness: f32,
+    pub(crate) trunk_contact: f32,
     getup_requested: bool,
 }
 
@@ -80,6 +81,7 @@ impl Default for PuppetState {
             pins: [1.0; PART_COUNT],
             face_up: false,
             stillness: 0.0,
+            trunk_contact: 0.0,
             getup_requested: false,
         }
     }
@@ -100,12 +102,23 @@ pub enum PuppetCommand {
         point: Option<Vec3>,
         kind: HitKind,
     },
+    /// A surface contact from a broad gameplay shape. Resolve the hint
+    /// against the current pose once, even for a newly mounted rig.
+    Contact {
+        hint: PuppetPart,
+        can_stagger: bool,
+        impulse: Vec3,
+        point: Vec3,
+        kind: HitKind,
+    },
     /// Glancing shoulder/crowd bump (ribcage slip-twist + orienting gaze toward `bumper_pos`).
     Bump {
         part: PuppetPart,
         impulse: Vec3,
         bumper_pos: Option<Vec3>,
     },
+    /// Blocked contact: recoil through the guarding arm without taking a wound.
+    Guard { side: Side, impulse: Vec3 },
     /// Trip / leg sweep: buckles or snags a leg and pitches the body forward into a stumble.
     Trip {
         side: Side,
@@ -237,6 +250,7 @@ fn enter(
     state.mode = to;
     state.time_in_mode = 0.0;
     state.stillness = 0.0;
+    state.trunk_contact = 0.0;
     events.write(PuppetEvent {
         puppet,
         kind: PuppetEventKind::ModeChanged { from, to },
@@ -268,40 +282,25 @@ pub fn process_inbox(
             continue;
         }
         for command in inbox.0.drain(..) {
+            let mut hit = |part, impulse, point, kind, surface| {
+                apply_hit_command(
+                    puppet, &mut state, &mut behaviours, &mut neuro, config, rig, sense,
+                    &mut forces, &mut events, part, impulse, point, kind, surface,
+                );
+            };
             match command {
                 PuppetCommand::Impulse { part, impulse, point } => {
-                    apply_hit_command(
-                        puppet,
-                        &mut state,
-                        &mut behaviours,
-                        &mut neuro,
-                        config,
-                        rig,
-                        sense,
-                        &mut forces,
-                        &mut events,
-                        part,
-                        impulse,
-                        point,
-                        HitKind::Blunt,
-                    );
+                    hit(part, impulse, point, HitKind::Blunt, None);
                 }
                 PuppetCommand::Hit { part, impulse, point, kind } => {
-                    apply_hit_command(
-                        puppet,
-                        &mut state,
-                        &mut behaviours,
-                        &mut neuro,
-                        config,
-                        rig,
-                        sense,
-                        &mut forces,
-                        &mut events,
-                        part,
-                        impulse,
-                        point,
-                        kind,
-                    );
+                    hit(part, impulse, point, kind, None);
+                }
+                PuppetCommand::Contact { hint, impulse, point, kind, can_stagger } => {
+                    if !point.is_finite() || !impulse.is_finite() || impulse.length_squared() < 1e-6 {
+                        continue;
+                    }
+                    let part = nearest_part(rig, sense, hint, point);
+                    hit(part, impulse, Some(point), kind, Some(can_stagger));
                 }
                 PuppetCommand::Bump { part, impulse, bumper_pos } => {
                     if !impulse.is_finite() {
@@ -348,13 +347,29 @@ pub fn process_inbox(
                         }
                     }
                 }
+                PuppetCommand::Guard { side, impulse } => {
+                    if !config.react_to_hits || !impulse.is_finite() || impulse.length_squared() < 1e-6
+                        || !matches!(state.mode, PuppetMode::Animated | PuppetMode::Active)
+                    {
+                        continue;
+                    }
+                    let impulse = impulse.clamp_length_max(0.18 * rig.total_mass);
+                    apply_capped_impulse(rig, &mut forces, PuppetPart::lower_arm(side), impulse * 0.65, None);
+                    apply_capped_impulse(rig, &mut forces, PuppetPart::upper_arm(side), impulse * 0.35, None);
+                    behaviours.start(Box::new(crate::behaviour::GuardRecoil::new(side)));
+                }
                 PuppetCommand::Trip { side, impulse } => {
                     if !impulse.is_finite() {
                         continue;
                     }
                     let calf = PuppetPart::calf(side);
                     let dir = impulse.reject_from(sense.up).normalize_or(sense.heading);
-                    let mag = impulse.length().clamp(24.0, rig.total_mass * MAX_WHOLE_BODY_DV);
+                    // Um rig com menos de ~1,7 kg punha o tecto abaixo do piso de 24 N·s e o
+                    // `clamp` entrava em pânico.
+                    let mag = impulse
+                        .length()
+                        .clamp(24.0, (rig.total_mass * MAX_WHOLE_BODY_DV).max(24.0));
+                    interrupt_rise(puppet, &mut state, &mut behaviours, &mut events);
                     // Snag the lower leg backward/sideways while pitching the chest forward!
                     apply_capped_impulse(rig, &mut forces, calf, -dir * (mag * 0.40), None);
                     apply_capped_impulse(
@@ -385,6 +400,9 @@ pub fn process_inbox(
                         continue;
                     }
                     let clamped = impulse.clamp_length_max(rig.total_mass * MAX_WHOLE_BODY_DV);
+                    if clamped.length() >= config.partial_hit_impulse {
+                        interrupt_rise(puppet, &mut state, &mut behaviours, &mut events);
+                    }
                     let parts = [PuppetPart::Pelvis, PuppetPart::SpineLower, PuppetPart::SpineUpper];
                     for p in parts {
                         apply_capped_impulse(
@@ -416,6 +434,7 @@ pub fn process_inbox(
                     }
                 }
                 PuppetCommand::Fall => {
+                    interrupt_rise(puppet, &mut state, &mut behaviours, &mut events);
                     if matches!(state.mode, PuppetMode::Animated | PuppetMode::Active) {
                         enter(&mut state, PuppetMode::Falling, puppet, &mut events);
                     }
@@ -436,6 +455,61 @@ pub fn process_inbox(
             }
         }
     }
+}
+
+// A second blow during the push-up must release the animation pins before
+// the next solver step. The new fall needs its own impact and settle timers.
+fn interrupt_rise(
+    puppet: Entity,
+    state: &mut PuppetState,
+    behaviours: &mut PuppetBehaviours,
+    events: &mut MessageWriter<PuppetEvent>,
+) {
+    if state.mode == PuppetMode::GettingUp {
+        behaviours.clear();
+        behaviours.start(Box::new(CatchFall::default()));
+        enter(state, PuppetMode::Falling, puppet, events);
+    }
+}
+
+// Gameplay contacts come from a broad character capsule, sometimes a frame
+// before the rig exists. Limit the lever to the struck part. Keep the same
+// point for the solver, the flinch and the hand reaching for the wound.
+fn contact_on_part(rig: &PuppetRig, sense: &PuppetSense, part: PuppetPart, point: Vec3) -> Vec3 {
+    let r = rig.part(part);
+    let b = sense.body(part);
+    let (axis, half) = match part.shape() {
+        PartShape::Across => {
+            let (l, r) = if part == PuppetPart::Pelvis {
+                (PuppetPart::ThighL, PuppetPart::ThighR)
+            } else {
+                (PuppetPart::UpperArmL, PuppetPart::UpperArmR)
+            };
+            let span = sense.body(r).pos - sense.body(l).pos;
+            (span.normalize_or_zero(), (0.5 * span.length()).min(0.17 * rig.height))
+        }
+        _ => (b.rot * r.axis_local, 0.5 * r.length),
+    };
+    let extent = (half - r.radius).max(0.0);
+    let along = (point - b.com).dot(axis).clamp(-extent, extent);
+    let centre = b.com + axis * along;
+    centre + (point - centre).clamp_length_max(r.radius)
+}
+
+/// Compare capsule surfaces, not bone pivots. Prefer the supplied zone
+/// for overlaps and near ties at the shoulder, elbow and hip.
+fn nearest_part(rig: &PuppetRig, sense: &PuppetSense, hint: PuppetPart, point: Vec3) -> PuppetPart {
+    let distance = |p| point.distance(contact_on_part(rig, sense, p, point));
+    let mut best = hint;
+    let mut gap = distance(hint) - 0.018 * rig.height;
+    for part in PuppetPart::ALL {
+        let d = distance(part);
+        if d < gap {
+            best = part;
+            gap = d;
+        }
+    }
+    best
 }
 
 /// Max single-step delta-v (m/s) applied to an individual body part. Prevents
@@ -497,10 +571,13 @@ fn apply_hit_command(
     impulse: Vec3,
     point: Option<Vec3>,
     kind: HitKind,
+    surface_stagger: Option<bool>,
 ) {
+    let contact = surface_stagger.is_some();
     if !impulse.is_finite() {
         return;
     }
+    let point = point.filter(|p| p.is_finite()).map(|p| contact_on_part(rig, sense, part, p));
     apply_capped_impulse(rig, forces, part, impulse, point);
     let body = sense.body(part);
     let local_offset = point
@@ -510,21 +587,28 @@ fn apply_hit_command(
     let severity = (mag / (rig.total_mass * 0.90)).clamp(0.0, 1.0);
     let trauma = neuro.record_hit(part, local_offset, impulse, severity, sense.time);
 
+    // Keep ordinary surface contacts local even on small rigs. Only a
+    // substantial impact can turn a build-up of fatigue into a stagger.
     let escalate_active = config.partial_hit_impulse.is_finite()
+        && surface_stagger.unwrap_or(true)
         && (mag >= config.partial_hit_impulse
             || trauma >= 0.65
             || (matches!(part.zone(), BodyZone::Leg(_)) && severity >= 0.32));
 
+    if config.react_to_hits && escalate_active {
+        interrupt_rise(puppet, state, behaviours, events);
+    }
     match state.mode {
         PuppetMode::Animated if config.react_to_hits => {
             let partial = !escalate_active;
             if !partial {
                 enter(state, PuppetMode::Active, puppet, events);
-                if severity > 0.30 || trauma > 0.70 {
+                if !contact && (severity > 0.30 || trauma > 0.70) {
                     behaviours.start(Box::new(ArmsWindmill::default()));
                 }
             }
             if config.reach_for_wound
+                && !(contact && partial)
                 && severity >= 0.24
                 && !matches!(part.zone(), BodyZone::Leg(_) | BodyZone::Pelvis)
             {
@@ -532,6 +616,9 @@ fn apply_hit_command(
             }
             if let Some(existing) = behaviours.get_mut::<HitReaction>(HitReaction::NAME) {
                 existing.stack(part, impulse, local_offset, kind, severity, partial);
+                if contact && partial {
+                    existing.localize();
+                }
             } else {
                 let mut hr = HitReaction::new(part, impulse, severity)
                     .with_kind(kind)
@@ -539,6 +626,9 @@ fn apply_hit_command(
                     .with_delay(config.reaction_delay);
                 if partial {
                     hr = hr.partial();
+                    if contact {
+                        hr.localize();
+                    }
                 }
                 behaviours.start(Box::new(hr));
             }
@@ -652,8 +742,15 @@ pub fn update_states(
         let is_calm_animated = state.mode == PuppetMode::Animated && behaviours.active.is_empty();
         neuro.tick(dt, sense.time, is_calm_animated);
 
-        let speed = sense.com_vel.length();
-        let still = speed < 0.3 && sense.body_touching();
+        // When a grounded skin keeps receiving small contact corrections,
+        // raw velocity may never settle despite the body staying in place.
+        // Keep the immediate impact response and require actual support.
+        let speed = if sense.body_supported() && state.time_in_mode > 0.45 {
+            sense.com_motion.length()
+        } else {
+            sense.com_vel.length()
+        };
+        let still = speed < 0.3 && sense.body_supported();
         state.stillness = if still { state.stillness + dt } else { 0.0 };
 
         let balancing = behaviours.has(BodyBalance::NAME) || behaviours.has(StaggerFall::NAME);
@@ -687,11 +784,26 @@ pub fn update_states(
                 behaviours.stop(StaggerFall::NAME);
                 behaviours.stop(ArmsWindmill::NAME);
                 behaviours.stop(ReachForWound::NAME);
+                // A planted palm alone can still be breaking a fall. Once
+                // the torso lands, let the floor carry it instead of reaching
+                // for the floor again on each small solver rebound.
+                let supported = [PuppetPart::Pelvis, PuppetPart::SpineLower, PuppetPart::SpineUpper]
+                    .iter().any(|p| sense.supported[p.index()]);
+                state.trunk_contact = if supported || (state.trunk_contact > 0.0 && sense.body_supported()) {
+                    state.trunk_contact + dt
+                } else {
+                    (state.trunk_contact - dt * 0.5).max(0.0)
+                };
                 behaviours.start_if_absent(Box::new(CatchFall::default()));
-                if config.wall_brace && sense.nearby_wall.is_some() {
+                if state.trunk_contact > 0.08 {
+                    behaviours.stop(WallBrace::NAME);
+                } else if config.wall_brace && sense.nearby_wall.is_some() {
                     behaviours.start_if_absent(Box::new(WallBrace::default()));
                 }
-                if (state.time_in_mode > 0.4 && state.stillness > 0.3) || state.time_in_mode > 5.0 {
+                if (sense.body_supported() && state.trunk_contact >= 0.22 && speed < 0.75)
+                    || (state.time_in_mode > 0.4 && state.stillness > 0.3)
+                    || (state.time_in_mode > 1.0 && sense.body_supported() && speed < 0.5)
+                {
                     behaviours.stop(CatchFall::NAME);
                     behaviours.stop(WallBrace::NAME);
                     enter(&mut state, PuppetMode::Down, puppet, &mut events);
@@ -700,11 +812,22 @@ pub fn update_states(
             PuppetMode::Down => {
                 behaviours.stop(CatchFall::NAME);
                 behaviours.stop(WallBrace::NAME);
-                if config.writhe_when_down {
+                if sense.is_high_fall(rig.height) {
+                    behaviours.stop(BodyWrithe::NAME);
+                    enter(&mut state, PuppetMode::Falling, puppet, &mut events);
+                } else if config.writhe_when_down {
                     behaviours.start_if_absent(Box::new(BodyWrithe::default()));
                 }
                 let auto = config.getup_delay >= 0.0 && state.time_in_mode >= config.getup_delay;
-                if (auto && state.stillness > 0.3) || state.getup_requested {
+                // A breathing or writhing character can be supported yet never
+                // spend 300 consecutive ms below the standing speed threshold.
+                // After a grace period, accept a quiet supported instant. Never
+                // force a sliding or airborne body upright on a timer alone.
+                let resting = state.stillness > 0.3
+                    || (state.time_in_mode >= config.getup_delay + 0.45
+                        && speed < 0.8
+                        && (sense.body_supported() || sense.feet_down() > 0));
+                if state.mode == PuppetMode::Down && ((auto && resting) || state.getup_requested) {
                     state.getup_requested = false;
                     behaviours.clear();
                     // Lying on the back when the chest faces up.
@@ -741,8 +864,8 @@ pub fn update_states(
             PuppetMode::GettingUp => {
                 let u = (state.time_in_mode / config.getup_duration.max(0.05)).clamp(0.0, 1.0);
                 let p = smooth(u);
-                // When `PhysicalGetUp` is driving the limbs early, keep physics visually
-                // dominant longer (`0..0.55`) before blending seamlessly into animation!
+                // Keep the recovery active until the final handoff. Write-back
+                // follows the cached joint arcs while the motors regain control.
                 let phys = if config.physical_getup {
                     1.0 - smooth((u - 0.35) / 0.65)
                 } else {
@@ -799,7 +922,15 @@ fn move_root(
     let anim_heading = (pelvis_rot * rig.part(PuppetPart::Pelvis).forward_local)
         .reject_from(up)
         .normalize_or(sense.heading);
-    let yaw = crate::rig::yaw_between(anim_heading, sense.heading, up);
+    // A prone pelvis points almost straight into the floor. Its projected
+    // forward vector flips by pi on a tiny roll. The hip line stays horizontal.
+    let heading = if sense.body_supported() {
+        let hips = sense.body(PuppetPart::ThighR).pos - sense.body(PuppetPart::ThighL).pos;
+        up.cross(hips).normalize_or(sense.heading)
+    } else {
+        sense.heading
+    };
+    let yaw = crate::rig::yaw_between(anim_heading, heading, up);
     let anim_pelvis = targets.pos(PuppetPart::Pelvis);
     let offset = (yaw * (anim_pelvis - root.translation)).reject_from(up);
     let body_pelvis = sense.body(PuppetPart::Pelvis).pos;

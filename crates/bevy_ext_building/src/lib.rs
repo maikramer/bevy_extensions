@@ -236,6 +236,81 @@ mod tests {
         assert!(saw_stage_change, "deve transitar de estágio de ruína");
     }
 
+    /// Um telhado que cede aos poucos (milésimas por passo) avisa a cada
+    /// décimo perdido. Antes, abaixo de 0,85, nunca mais havia rasgão e a
+    /// tampa de neve/abrigo ficava a de um telhado inteiro.
+    #[test]
+    fn telhado_que_cede_aos_poucos_avisa_a_cada_decimo() {
+        let profile = aging_ruin();
+        let envelope = BuildingEnvelope::from_profile(&profile, None);
+        let mut state = BuildingState::from_profile(&profile, 7, 0.0);
+        state.ruin = 0.3;
+        state.roof_integrity = 0.8;
+        let env = BuildingEnvironment {
+            delta_days: 0.0,
+            day_of_year: 140.0,
+            wind_dir: Vec2::X,
+            wind_strength: 1.0,
+            rain: 0.0,
+            snow_depth: 0.0,
+            temperature_c: 14.0,
+            time_multiplier: 1.0,
+        };
+        let entity = Entity::from_bits(1);
+        let mut breaches = 0;
+        let start = state.roof_integrity;
+        for _ in 0..200_000 {
+            let out = step_building(entity, &mut state, &profile, &envelope, &env, 0.25, 0.0);
+            breaches += usize::from(out.roof_breached.is_some());
+            if state.roof_integrity < start - 0.25 {
+                break;
+            }
+        }
+        assert!(
+            state.roof_integrity < start - 0.25,
+            "as rajadas desgastam o telhado: {}",
+            state.roof_integrity
+        );
+        assert!(breaches >= 2, "rasgões avisados: {breaches}");
+    }
+
+    #[test]
+    fn comando_com_nan_nao_toca_no_estado() {
+        let profile = village_timber();
+        let envelope = BuildingEnvelope::from_profile(&profile, None);
+        let mut state = BuildingState::from_profile(&profile, 1, 0.0);
+        let e = Entity::from_bits(10);
+        let (ruin, roof, vines) = (state.ruin, state.roof_integrity, state.vines);
+        for cmd in [
+            BuildingCommand::SetRuin {
+                building: e,
+                ruin: f32::NAN,
+            },
+            BuildingCommand::SetVines {
+                building: e,
+                vines: f32::NAN,
+            },
+            BuildingCommand::TearRoof {
+                building: e,
+                amount: f32::NAN,
+                wind_dir: Vec2::X,
+            },
+            BuildingCommand::Repair {
+                building: e,
+                amount: f32::INFINITY,
+                clear_vines: true,
+            },
+        ] {
+            let out = apply_command(e, &mut state, &profile, &envelope, &cmd);
+            assert!(out.detaches.is_empty(), "{cmd:?}");
+        }
+        assert_eq!(
+            (state.ruin, state.roof_integrity, state.vines),
+            (ruin, roof, vines)
+        );
+        assert!(state.ruin.is_finite() && state.roof_integrity.is_finite());
+    }
+
     #[test]
     fn fogo_queima_trepadeiras_propaga_e_chuva_apaga() {
         let profile = village_timber();

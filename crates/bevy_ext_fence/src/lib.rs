@@ -42,9 +42,9 @@ pub mod specs;
 /// O contrato de uma cerca autorada, re-exportado para o host só precisar deste crate.
 pub use bevy_ext_scene::FenceSpec;
 
-pub use layout::{FenceFrame, FenceLayout, Ground, LayoutError, Post, Rng, Span};
+pub use layout::{FenceFrame, FenceLayout, Ground, LayoutError, Post, RopeLine, Rng, Span};
 pub use plugin::{
-    ColliderMode, FenceBuilt, FenceGround, FenceGroundProvider, FencePart, FencePlugin, FenceSettingsValue,
+    ColliderMode, DynamicRopes, FenceBuilt, FenceGround, RopeLines, FenceGroundProvider, FencePart, FencePlugin, FenceSettingsValue,
     FenceStyleSet, collider_pieces, frame_of, seed_key,
 };
 #[cfg(feature = "physics")]

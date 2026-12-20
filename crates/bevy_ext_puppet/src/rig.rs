@@ -200,6 +200,8 @@ pub struct PartRig {
     /// with the part it drives, if any.
     pub path: Vec<(Entity, Option<PuppetPart>)>,
     pub mass: f32,
+    /// Centre of mass relative to the bone pivot in body space.
+    pub com_local: Vec3,
     /// Segment length (m).
     pub length: f32,
     pub radius: f32,
@@ -427,16 +429,19 @@ fn measure(
             .map(|a| Vec3::from(a.translation))
     });
 
-    let foot_y = p(FootL).dot(up).min(p(FootR).dot(up));
+    // The swing foot can be well above the stance foot at hand-off.
+    // Size both soles from the planted ankle, never extend a lifted boot to the floor.
+    let stance = if p(FootL).dot(up) <= p(FootR).dot(up) { 0 } else { 1 };
+    let foot_y = p([FootL, FootR][stance]).dot(up);
     let span = (head_pos.dot(up) - foot_y).max(0.2);
     // Head bone ≈ 0.87 H, ankle ≈ 0.039 H above the sole.
     let height = span / 0.83;
     let mut ankle_height = 0.039 * height;
-    if let Some(t) = toe[0].or(toe[1]) {
+    if let Some(t) = toe[stance] {
         // The ball of the foot sits ~0.02 H above the sole.
         let from_toe = foot_y - (t.dot(up) - 0.02 * height);
         if from_toe > 0.01 {
-            ankle_height = from_toe;
+            ankle_height = from_toe.min(0.08 * height);
         }
     }
     let ground_y = foot_y - ankle_height;
@@ -563,7 +568,7 @@ fn part_geometry(part: PuppetPart, m: &Measured) -> PartGeometry {
             let back = 0.045 * h;
             let front = toe_dist + 0.035 * h;
             let length = back + front;
-            let height = (body_pos.dot(m.up) - m.ground_y).max(0.02);
+            let height = m.ankle_height.max(0.02);
             let width = 0.055 * h;
             let side = m.up.cross(fwd).normalize();
             let box_rot_w = Quat::from_mat3(&Mat3::from_cols(side, m.up, fwd)).normalize();
@@ -699,9 +704,9 @@ fn spawn_rig(
         let density = mass / geo.volume.max(1e-6);
         // The contact shape can change during a fall. Preserve the anatomical
         // mass, centre of mass and inertia used to tune the muscles.
-        let fall = fall_colliders[i].take().map(|shape| {
-            (shape, MassPropertiesBundle::from_shape(&geo.collider, density))
-        });
+        let properties = MassPropertiesBundle::from_shape(&geo.collider, density);
+        let com_local = properties.center_of_mass.0;
+        let fall = fall_colliders[i].take().map(|shape| (shape, properties));
         let body = commands
             .spawn((
                 Name::new(format!("puppet {part:?}")),
@@ -752,6 +757,7 @@ fn spawn_rig(
             muscle: None,
             path,
             mass,
+            com_local,
             length: geo.length,
             radius: geo.radius,
             axis_local: geo.axis_local,
@@ -907,7 +913,7 @@ fn spawn_rig(
     let mut com = Vec3::ZERO;
     for part in PuppetPart::ALL {
         let i = part.index();
-        let mid = m.pos[i] + (m.end[i] - m.pos[i]) * 0.5;
+        let mid = m.pos[i] + m.rot[i] * parts[i].com_local;
         com += mid * parts[i].mass;
     }
     com /= config.total_mass;

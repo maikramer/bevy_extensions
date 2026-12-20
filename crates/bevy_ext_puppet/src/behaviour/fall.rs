@@ -30,7 +30,11 @@ use crate::part::{BodyZone, Limb, PuppetPart, Side};
 #[derive(Clone, Debug, Default)]
 pub struct CatchFall {
     t: f32,
-    hands_down: f32,
+    hands_down: [f32; 2],
+    back_contact: f32,
+    turn_sign: f32,
+    // Don't return to flailing after committing to a landing.
+    bracing: bool,
     flail_phase: f32,
     recoil_timer: f32,
     impacted_torso: bool,
@@ -54,6 +58,13 @@ impl Behaviour for CatchFall {
         let up = s.up;
         let right = ctx.right();
         let fwd = s.heading;
+
+        if ctx.state.trunk_contact > 0.08 {
+            for limb in Limb::ALL {
+                out.limb(limb, JointTarget::Current, 0.12, priority::PROTECT);
+            }
+            return BehaviourStatus::Running;
+        }
 
         // Detect heavy torso/pelvis/head ground slams for brief post-impact recoil.
         if !self.impacted_torso
@@ -80,7 +91,12 @@ impl Behaviour for CatchFall {
         }
 
         // ---- Mode 1: High Free-Fall (Airborne Flail & Righting Reflex) ------
-        if s.is_high_fall(h) {
+        if s.landing.is_some() && s.predicted_impact_time <= 0.28 {
+            self.bracing = true;
+        }
+        if s.is_high_fall(h) && !self.bracing {
+            // Time aloft shouldn't exhaust the protection envelope.
+            self.t = 0.0;
             self.flail_phase += std::f32::consts::TAU * 2.4 * dt;
             let l_h = s.angular_momentum.reject_from(up);
             let spin_sense = if l_h.dot(right) >= 0.0 { 1.0 } else { -1.0 };
@@ -144,7 +160,7 @@ impl Behaviour for CatchFall {
             }
 
             // Look down toward the approaching landing spot!
-            let ground_pt = s.lift(s.flat(s.com), s.ground);
+            let ground_pt = s.landing.map_or_else(|| s.lift(s.flat(s.com), s.ground), |p| p.point);
             out.look_at(ground_pt, priority::PROTECT - 1, 0.25);
             tuck_chin(ctx, out, -0.35, 2.0);
             out.joint(PuppetPart::SpineLower, JointTarget::Animation, 0.9, priority::PROTECT);
@@ -213,27 +229,22 @@ impl Behaviour for CatchFall {
         };
         let fwd_dot = fall.dot(fwd);
         let side_dot = fall.dot(right); // > 0 falling to right, < 0 falling to left
-        let backward = fwd_dot < -0.30;
+        // After the back hits, a rebound reverses velocity but the chest
+        // still faces up. Keep protecting the back of the head while supine.
+        let backward = fwd_dot < -0.30 || (s.body_supported() && s.face_up_dot > 0.55);
         let sideways = !backward && fwd_dot < 0.35 && side_dot.abs() > 0.45;
 
-        let hands_touch = s.touching(PuppetPart::HandL)
-            || s.touching(PuppetPart::HandR)
-            || s.touching(PuppetPart::LowerArmL)
-            || s.touching(PuppetPart::LowerArmR);
-        if hands_touch {
-            self.hands_down += dt;
+        // Aim at the landing plane while airborne. Once an arm makes
+        // contact it yields independently, the other arm can still reach out.
+        // Backward breakfalls spread the load across both arms. Yield
+        // together on first contact to avoid rolling onto the other shoulder.
+        if backward && [PuppetPart::HandL, PuppetPart::HandR, PuppetPart::LowerArmL, PuppetPart::LowerArmR]
+            .iter().any(|&part| s.touching(part))
+        {
+            self.back_contact += dt;
         }
-        // Firm reach before impact; upon contact, eccentric compliant push-up
-        // absorption (taper stiffness, raise damping) so elbows soak energy smoothly,
-        // then relax gently onto the ground once velocity is absorbed.
-        let (arm_k, arm_d) = if self.hands_down > 0.0 {
-            let relax = (1.0 - ((self.hands_down - 0.55) / 0.85).clamp(0.0, 1.0)).max(0.15);
-            (((3.2 - 5.2 * self.hands_down).max(0.85)) * relax, 1.80)
-        } else {
-            (3.2, 1.05)
-        };
-
-        let ground_n = s.ground_normal;
+        let ground_n = s.landing.map_or(s.ground_normal, |p| p.normal);
+        let plane = s.landing.map_or_else(|| s.lift(s.flat(s.com), s.ground), |p| p.point);
         let t_imp = s.predicted_impact_time.clamp(0.05, 0.48);
         let lead = (v_h * (t_imp * 0.65)).clamp_length_max(0.45 * h);
         let anchor_flat = s.flat(s.com + lead * 0.55);
@@ -292,7 +303,25 @@ impl Behaviour for CatchFall {
                 fall * (0.29 * h) + lateral * ((0.12 + 0.12 * side_bias) * h)
             };
 
-            let mut hand_target = s.lift(anchor_flat + s.flat(reach), s.ground + 0.02);
+            let arm_touch = [hand, lower].iter().any(|&part| {
+                s.touching(part) && s.contact_normal(part).dot(ground_n) > 0.45
+            });
+            let held = &mut self.hands_down[side.index()];
+            if arm_touch {
+                *held += dt;
+            } else {
+                *held = (*held - dt * 0.5).max(0.0);
+            }
+            let contact = if backward { self.back_contact } else { *held };
+            let (arm_k, arm_d) = if contact > 0.0 {
+                let relax = (1.0 - ((contact - 0.55) / 0.85).clamp(0.0, 1.0)).max(0.15);
+                ((3.2 - 5.2 * contact).max(0.85) * relax, 1.80)
+            } else {
+                (3.2, 1.05)
+            };
+            let flat = s.lift(anchor_flat + s.flat(reach), plane.dot(up));
+            let slope = (plane - flat).dot(ground_n) / ground_n.dot(up).max(0.45);
+            let mut hand_target = s.lift(s.flat(flat), plane.dot(up) + 0.02 + slope.clamp(-0.25 * h, 0.25 * h));
             // Keep elbows slightly pre-bent (~92% reach) so arms never lock rigid at impact.
             let max_reach = (urig.length + lrig.length) * 0.93;
             let from_sh = hand_target - shoulder;
@@ -335,9 +364,8 @@ impl Behaviour for CatchFall {
             // Upon hand/forearm ground contact while STILL descending, emit pure
             // velocity-braking arm VirtualForce along ground normal (zero static
             // push-up force once settled so the character rests calmly on the floor!).
-            let arm_touch = s.touching(hand) || s.touching(lower);
             let v_down = (-s.com_vel.dot(ground_n)).max(0.0);
-            if arm_touch && !backward && v_down > 0.35 && self.hands_down < 0.55 {
+            if arm_touch && !backward && v_down > 0.35 && *held < 0.55 {
                 let mg = s.total_mass * s.g.max(9.81);
                 let brace_f = (0.14 * (v_down - 0.35) * mg).clamp(0.0, 0.32 * mg);
                 out.virtual_forces.push(VirtualForce::arm(
@@ -367,9 +395,13 @@ impl Behaviour for CatchFall {
             // Labyrinthine head righting: tilt head AWAY from the approaching ground!
             let chest_rot = ctx.rot(PuppetPart::SpineUpper);
             let anim_head = chest_rot * ctx.targets.local[PuppetPart::Head.index()];
-            let tilt_away = if side_dot > 0.0 { 0.55 } else { -0.55 };
-            let roll_q = Quat::from_axis_angle(fwd, tilt_away * settle_fade);
-            let chin_q = Quat::from_axis_angle(right, -0.22 * settle_fade);
+            let chest = rig.part(PuppetPart::SpineUpper);
+            let roll_axis = chest_rot * chest.forward_local;
+            let pitch_axis = roll_axis.cross(chest_rot * chest.up_local).normalize_or(right);
+            // Forward × up points right. Roll opposite the falling side.
+            let tilt_away = -side_dot.signum() * 0.55;
+            let roll_q = Quat::from_axis_angle(roll_axis, tilt_away * settle_fade);
+            let chin_q = Quat::from_axis_angle(pitch_axis, -0.22 * settle_fade);
             let goal = (roll_q * chin_q * anim_head).normalize();
             out.joint(PuppetPart::Head, JointTarget::World(goal), 2.6 * settle_fade, priority::PROTECT);
             out.joint(PuppetPart::SpineLower, JointTarget::Animation, 0.70 * settle_fade, priority::PROTECT);
@@ -384,9 +416,16 @@ impl Behaviour for CatchFall {
             // Forward fall: slight head turn aside + chin lift protects nose/teeth from floor!
             let chest_rot = ctx.rot(PuppetPart::SpineUpper);
             let anim_head = chest_rot * ctx.targets.local[PuppetPart::Head.index()];
-            let turn_sign = if side_dot >= 0.0 { -1.0 } else { 1.0 };
-            let turn_q = Quat::from_axis_angle(up, turn_sign * 0.48 * settle_fade);
-            let lift_q = Quat::from_axis_angle(right, 0.22 * settle_fade);
+            // Pick one cheek for this fall. Small lateral velocity changes
+            // near zero must not flip the neck target every solver step.
+            if self.turn_sign == 0.0 {
+                self.turn_sign = if side_dot >= 0.0 { 1.0 } else { -1.0 };
+            }
+            let chest = rig.part(PuppetPart::SpineUpper);
+            let neck = chest_rot * chest.up_local;
+            let pitch_axis = (chest_rot * chest.forward_local).cross(neck).normalize_or(right);
+            let turn_q = Quat::from_axis_angle(neck, self.turn_sign * 0.48 * settle_fade);
+            let lift_q = Quat::from_axis_angle(pitch_axis, 0.22 * settle_fade);
             let goal = (turn_q * lift_q * anim_head).normalize();
             out.joint(PuppetPart::Head, JointTarget::World(goal), 2.5 * settle_fade, priority::PROTECT);
             out.joint(PuppetPart::SpineLower, JointTarget::Animation, 0.80 * settle_fade, priority::PROTECT);
@@ -401,7 +440,8 @@ impl Behaviour for CatchFall {
 
 fn tuck_chin(ctx: &BehaviourCtx, out: &mut PuppetRequests, angle: f32, stiffness: f32) {
     let chest_rot = ctx.rot(PuppetPart::SpineUpper);
-    let axis_local = (chest_rot.inverse() * ctx.right()).normalize_or(Vec3::X);
+    let chest = ctx.rig.part(PuppetPart::SpineUpper);
+    let axis_local = chest.forward_local.cross(chest.up_local).normalize_or(chest_rot.inverse() * ctx.right());
     let head_local = Quat::from_axis_angle(axis_local, angle) * ctx.targets.local[PuppetPart::Head.index()];
     out.joint(PuppetPart::Head, JointTarget::Local(head_local.normalize()), stiffness, priority::PROTECT);
 }
@@ -441,6 +481,8 @@ pub struct BodyWrithe {
     pub frequency: f32,
     pub stiffness: f32,
     t: f32,
+    breath_phase: f32,
+    rest: Option<[Quat; 3]>,
 }
 
 impl Default for BodyWrithe {
@@ -450,12 +492,27 @@ impl Default for BodyWrithe {
             frequency: 0.36,
             stiffness: 0.35,
             t: 0.0,
+            breath_phase: 0.0,
+            rest: None,
         }
     }
 }
 
 impl BodyWrithe {
     pub const NAME: &'static str = "body_writhe";
+
+    // Integrate phase instead of multiplying elapsed time by a changing
+    // frequency. Fatigue speeds the next breath without skipping a beat.
+    fn breathe(&mut self, dt: f32, fatigue: f32, guarding: f32) -> f32 {
+        let rate = self.frequency * (1.0 + 0.55 * fatigue);
+        self.breath_phase = (self.breath_phase + dt * rate).rem_euclid(1.0);
+        let inhale = if self.breath_phase < 0.4 {
+            smooth(self.breath_phase / 0.4)
+        } else {
+            smooth((1.0 - self.breath_phase) / 0.6)
+        };
+        (1.0 - 2.0 * inhale) * (1.0 - 0.55 * guarding)
+    }
 }
 
 impl Behaviour for BodyWrithe {
@@ -466,6 +523,24 @@ impl Behaviour for BodyWrithe {
     fn update(&mut self, ctx: &BehaviourCtx, out: &mut PuppetRequests) -> BehaviourStatus {
         self.t += ctx.dt;
         let fade = smooth(self.t / 0.7);
+        // Breathing is a small excursion about the pose that came to
+        // rest. Never drive grounded limbs back toward a standing clip.
+        if ctx.state.mode == crate::state::PuppetMode::Down {
+            let parts = [PuppetPart::SpineLower, PuppetPart::SpineUpper, PuppetPart::Head];
+            let rest = *self.rest.get_or_insert_with(|| parts.map(|part| {
+                ctx.rot(part.parent().unwrap()).inverse() * ctx.rot(part)
+            }));
+            let breath = self.breathe(ctx.dt, ctx.neuro.breathing_effort(), ctx.neuro.guarding[Limb::Spine as usize]);
+            for (i, part) in parts.into_iter().enumerate() {
+                let parent = ctx.rig.part(part.parent().unwrap());
+                let axis = parent.forward_local.cross(parent.up_local).normalize_or(Vec3::X);
+                let angle = [0.045, 0.08, -0.035][i] * self.amplitude * fade * breath;
+                let target = Quat::from_axis_angle(axis, angle) * rest[i];
+                out.joint(part, JointTarget::Local(target.normalize()), 0.08 * self.stiffness, priority::BALANCE);
+            }
+            return BehaviourStatus::Running;
+        }
+        let tone = self.stiffness;
         let s = ctx.sense;
         let rig = ctx.rig;
         let right = ctx.right();
@@ -473,21 +548,18 @@ impl Behaviour for BodyWrithe {
         let fwd = s.heading;
 
         // 1. Breathing cycle + gentle fetal spine curl (stronger if wounded in chest/gut).
-        let breath = (std::f32::consts::TAU * self.frequency * self.t).sin();
+        let guarding = ctx.neuro.guarding[Limb::Spine as usize];
+        let breath = self.breathe(ctx.dt, ctx.neuro.breathing_effort(), guarding);
         let groan = (std::f32::consts::TAU * self.frequency * 0.55 * self.t + 0.9).sin();
-        let curl_bias = if ctx.neuro.wound.is_some_and(|w| matches!(w.part.zone(), BodyZone::Abdomen | BodyZone::Chest)) {
-            0.34
-        } else {
-            0.16
-        };
+        let curl_bias = 0.16 + 0.18 * guarding;
         let pelvis_rot = ctx.rot(PuppetPart::Pelvis);
         let spine_pitch = (pelvis_rot.inverse() * right).normalize_or(Vec3::X);
         let lower_q = Quat::from_axis_angle(spine_pitch, -(curl_bias + 0.10 * breath) * fade)
             * ctx.targets.local[PuppetPart::SpineLower.index()];
         let upper_q = Quat::from_axis_angle(spine_pitch, -(curl_bias * 1.1 + 0.14 * breath) * fade)
             * ctx.targets.local[PuppetPart::SpineUpper.index()];
-        out.joint(PuppetPart::SpineLower, JointTarget::Local(lower_q.normalize()), self.stiffness * 1.2, priority::BALANCE);
-        out.joint(PuppetPart::SpineUpper, JointTarget::Local(upper_q.normalize()), self.stiffness * 1.2, priority::BALANCE);
+        out.joint(PuppetPart::SpineLower, JointTarget::Local(lower_q.normalize()), tone * 1.2, priority::BALANCE);
+        out.joint(PuppetPart::SpineUpper, JointTarget::Local(upper_q.normalize()), tone * 1.2, priority::BALANCE);
 
         // 2. Slow head roll & slight groaning lift.
         let head_yaw = 0.42 * self.amplitude * groan * fade;
@@ -496,20 +568,25 @@ impl Behaviour for BodyWrithe {
         let head_q = Quat::from_axis_angle((chest_rot.inverse() * up).normalize_or(Vec3::Y), head_yaw)
             * Quat::from_axis_angle((chest_rot.inverse() * right).normalize_or(Vec3::X), head_pitch)
             * ctx.targets.local[PuppetPart::Head.index()];
-        out.joint(PuppetPart::Head, JointTarget::Local(head_q.normalize()), self.stiffness * 1.3, priority::BALANCE);
+        out.joint(PuppetPart::Head, JointTarget::Local(head_q.normalize()), tone * 1.3, priority::BALANCE);
 
         // 3. Asymmetric legs: draw one knee softly up while the other rests looser.
-        let knee_l = (0.85 + 0.25 * breath) * fade;
-        let knee_r = (0.35 + 0.20 * groan) * fade;
-        for (side, hip_f, knee_f) in [(Side::Left, 0.52, knee_l), (Side::Right, 0.22, knee_r)] {
+        let tucked = if ctx.neuro.guarding[Limb::RightLeg as usize] > ctx.neuro.guarding[Limb::LeftLeg as usize] {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        let bent = (0.85 + 0.25 * breath) * fade;
+        let loose = (0.35 + 0.20 * groan) * fade;
+        for (side, hip_f, knee_f) in [(tucked, 0.52, bent), (tucked.opposite(), 0.22, loose)] {
             let thigh = PuppetPart::thigh(side);
             let calf = PuppetPart::calf(side);
-            let tq = Quat::from_axis_angle(spine_pitch, -hip_f * fade) * ctx.targets.local[thigh.index()];
+            let tq = Quat::from_axis_angle(spine_pitch, hip_f * fade) * ctx.targets.local[thigh.index()];
             let calf_rig = rig.part(calf);
             let hinge = calf_rig.axis_local.cross(-calf_rig.forward_local).normalize_or(Vec3::NEG_X);
             let cq = Quat::from_axis_angle(hinge, knee_f) * ctx.targets.local[calf.index()];
-            out.joint(thigh, JointTarget::Local(tq.normalize()), self.stiffness, priority::BALANCE);
-            out.joint(calf, JointTarget::Local(cq.normalize()), self.stiffness, priority::BALANCE);
+            out.joint(thigh, JointTarget::Local(tq.normalize()), tone, priority::BALANCE);
+            out.joint(calf, JointTarget::Local(cq.normalize()), tone, priority::BALANCE);
         }
 
         // 4. Arms: clutch sore area gently or draw loosely toward chest/side.
@@ -518,16 +595,21 @@ impl Behaviour for BodyWrithe {
             let b = s.body(w.part);
             b.pos + b.rot * w.local_point + fwd * (0.06 * rig.height)
         });
+        let free_hand = match ctx.neuro.wound.map(|w| w.part.zone()) {
+            Some(BodyZone::Arm(side)) => side.opposite(),
+            Some(BodyZone::Leg(side)) => side,
+            _ => Side::Right,
+        };
         for side in [Side::Left, Side::Right] {
             let sign = if side == Side::Right { 1.0 } else { -1.0 };
             let upper = PuppetPart::upper_arm(side);
             let lower = PuppetPart::lower_arm(side);
-            if side == Side::Right
+            if side == free_hand
                 && let Some(wp) = wound_pt
             {
                 let urig = rig.part(upper);
                 let lrig = rig.part(lower);
-                let pole = (right * 0.65 - up * 0.55 - fwd * 0.3).normalize();
+                let pole = (right * (sign * 0.65) - up * 0.55 - fwd * 0.3).normalize();
                 let (ur, lr, _) = solve_arm_ik(
                     ctx.pos(upper),
                     wp,
@@ -541,8 +623,8 @@ impl Behaviour for BodyWrithe {
                     ctx.rot(upper),
                     ctx.rot(lower),
                 );
-                out.joint(upper, JointTarget::World(ur), self.stiffness * 1.4, priority::BALANCE);
-                out.joint(lower, JointTarget::Local((ur.inverse() * lr).normalize()), self.stiffness * 1.4, priority::BALANCE);
+                out.joint(upper, JointTarget::World(ur), tone * 1.4, priority::BALANCE);
+                out.joint(lower, JointTarget::Local((ur.inverse() * lr).normalize()), tone * 1.4, priority::BALANCE);
             } else {
                 let rest_dir = (right * (sign * (0.55 + 0.18 * groan))
                     + fwd * (0.35 + 0.15 * breath)
@@ -551,8 +633,8 @@ impl Behaviour for BodyWrithe {
                 let ur = aim(ctx.rot(upper), rig.part(upper).axis_local, rest_dir);
                 let lr_dir = (chest + fwd * (0.14 * rig.height) - ctx.pos(lower)).normalize_or(rest_dir);
                 let lr = aim(ctx.rot(lower), rig.part(lower).axis_local, lr_dir);
-                out.joint(upper, JointTarget::World(ur), self.stiffness, priority::BALANCE);
-                out.joint(lower, JointTarget::World(lr), self.stiffness, priority::BALANCE);
+                out.joint(upper, JointTarget::World(ur), tone, priority::BALANCE);
+                out.joint(lower, JointTarget::World(lr), tone, priority::BALANCE);
             }
         }
         BehaviourStatus::Running

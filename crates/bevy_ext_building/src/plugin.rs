@@ -24,10 +24,25 @@ use crate::lifecycle::{
     BuildingCommand, BuildingDetachEvent, BuildingFireEvent, BuildingRoofBreachedEvent,
     BuildingStageChangedEvent, apply_command, step_building_with_biome, step_fire_spread,
 };
-use crate::ruin_mesh::{RuinMeshParams, build_debris_mesh, build_ruin_meshes};
+use crate::ruin_mesh::{RuinMeshParams, build_debris_mesh, build_ruin_meshes_on};
 use crate::specs::{BuildingProfile, BuildingSettings, find, presets, resolve};
 use crate::state::{BuildingBiomeClimate, BuildingEnvironment, BuildingState, SeasonTint};
 use crate::vines::{VineParams, VineSkeleton, build_vine_meshes_from};
+
+/// Altura do terreno em coordenadas de mundo para o entulho procedural.
+/// Sem este recurso, a base do edifício é o plano do solo.
+#[derive(Resource)]
+pub struct BuildingGround(pub Box<dyn Fn(Vec2) -> f32 + Send + Sync>);
+
+impl BuildingGround {
+    pub fn local_height(&self, transform: &GlobalTransform, at: Vec2, base_y: f32) -> Option<f32> {
+        let origin = transform.transform_point(Vec3::new(at.x, base_y, at.y));
+        let up = transform.affine().transform_vector3(Vec3::Y).y;
+        let delta = (self.0)(origin.xz()) - origin.y;
+        // Evitar projetar restos de pontes ou pisos elevados no fundo do vale.
+        (up > 0.001 && delta.abs() <= 2.0).then(|| base_y + delta / up)
+    }
+}
 
 /// Foco de proximidade para streaming das malhas 3D de trepadeiras/ruína e
 /// destroços físicos. Com `pos: None` (testes / editor) tudo constrói sempre;
@@ -422,7 +437,9 @@ fn simulate_buildings(
     let mut queued: Vec<BuildingCommand> = Vec::new();
     for cmd in commands_in.read() {
         if let BuildingCommand::AdvanceDays { days } = cmd {
-            extra_days += days.max(0.0);
+            if days.is_finite() {
+                extra_days += days.max(0.0);
+            }
         } else {
             queued.push(cmd.clone());
         }
@@ -595,6 +612,7 @@ fn rebuild_visuals(
     settings: Res<BuildingSettingsValue>,
     env: Res<BuildingEnvironment>,
     focus: Res<BuildingFocus>,
+    ground: Option<Res<BuildingGround>>,
     server: Option<Res<AssetServer>>,
     mut tiled: Option<ResMut<WorldTiledTextures>>,
     mut fence_mats: ResMut<FenceMaterials>,
@@ -721,7 +739,7 @@ fn rebuild_visuals(
                     commands.entity(kid).despawn();
                 }
             }
-            let built = build_ruin_meshes(
+            let built = build_ruin_meshes_on(
                 envelope,
                 RuinMeshParams {
                     material: visuals.profile.material,
@@ -730,6 +748,10 @@ fn rebuild_visuals(
                     char_level: state.fire.char_level,
                 },
                 state.seed,
+                |at| match (&ground, tf) {
+                    (Some(ground), Some(tf)) => ground.local_height(tf, at, envelope.base_y),
+                    _ => Some(envelope.base_y),
+                },
             );
             let spawn_part = |commands: &mut Commands,
                               meshes: &mut Assets<Mesh>,
@@ -919,7 +941,9 @@ fn spawn_detached_debris(
         let surf = build_debris_mesh(ev.kind, ev.seed, ev.char_level);
         let mesh_handle = meshes.add(surf.to_mesh());
         let mat_handle = mats.debris(ev.kind, &mut std_mats);
-        let lifetime = (cfg.debris_lifetime_s > 0.0)
+        // `Timer::from_seconds` entra em pânico com um infinito: um valor
+        // não finito do inspector vale "sem prazo", como o 0.
+        let lifetime = (cfg.debris_lifetime_s.is_finite() && cfg.debris_lifetime_s > 0.0)
             .then(|| Timer::from_seconds(cfg.debris_lifetime_s, TimerMode::Once));
 
         let mut spawned = commands.spawn((

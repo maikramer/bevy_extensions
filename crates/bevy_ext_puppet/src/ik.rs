@@ -10,8 +10,11 @@ pub fn two_bone_mid(root: Vec3, target: Vec3, l1: f32, l2: f32, pole: Vec3) -> V
     let to = target - root;
     let dist = to.length();
     let dir = if dist > 1e-5 { to / dist } else { Vec3::NEG_Y };
-    let d = dist.clamp((l1 - l2).abs() + 1e-3, l1 + l2 - 1e-3);
-    let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d)).clamp(-1.0, 1.0);
+    // `f32::clamp` entra em pânico com `min > max`: um segmento com menos de
+    // 1 mm (rig escalado quase a zero) fazia-o.
+    let lo = (l1 - l2).abs() + 1e-3;
+    let d = dist.clamp(lo, (l1 + l2 - 1e-3).max(lo));
+    let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1.max(1e-6) * d)).clamp(-1.0, 1.0);
     let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
     let mut perp = pole - dir * pole.dot(dir);
     if perp.length_squared() < 1e-8 {
@@ -225,5 +228,11 @@ mod tests {
         let axis_angle = rel.to_scaled_axis();
         assert!(axis_angle.x > 0.2, "elbow must flex positively around +X: {axis_angle:?}");
         assert!(axis_angle.y.abs() < 1e-3 && axis_angle.z.abs() < 1e-3, "off-hinge twist: {axis_angle:?}");
+    }
+
+    #[test]
+    fn two_bone_mid_survives_a_degenerate_chain() {
+        let mid = super::two_bone_mid(Vec3::ZERO, Vec3::new(0.0, -0.5, 0.0), 0.0005, 0.0002, Vec3::Z);
+        assert!(mid.is_finite());
     }
 }

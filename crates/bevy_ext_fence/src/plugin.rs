@@ -45,6 +45,46 @@ pub struct FenceStyleSet(pub Vec<FenceStyle>);
 #[derive(Resource, Debug, Default, Clone, PartialEq)]
 pub struct FenceSettingsValue(pub Option<FenceSettings>);
 
+/// O host simula as cordas (um solver de corda, como o `bevy_ext_verlet`):
+/// as cercas e as pontes deixam de as desenhar como tubo fixo e publicam-nas
+/// em [`RopeLines`]. Os nós das pontas continuam na malha.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicRopes(pub bool);
+
+/// As cordas de uma cerca/ponte em espaço local dela, com os materiais por
+/// [`layout::Slot`] e o tamanho de uma repetição da textura (m).
+#[derive(Component, Debug, Clone)]
+pub struct RopeLines {
+    pub lines: Vec<layout::RopeLine>,
+    pub materials: [Option<Handle<StandardMaterial>>; 3],
+    pub uv_tile: f32,
+}
+
+impl RopeLines {
+    /// Publica (ou tira) as cordas de uma peça acabada de gerar; devolve a
+    /// peça a desenhar (sem os tubos das cordas quando são simuladas).
+    pub fn publish<'a>(
+        commands: &mut Commands,
+        entity: Entity,
+        dynamic: bool,
+        pieces: &'a FenceLayout,
+        materials: &[Option<Handle<StandardMaterial>>; 3],
+        uv_tile: f32,
+    ) -> std::borrow::Cow<'a, FenceLayout> {
+        if dynamic && !pieces.ropes.is_empty() {
+            commands.entity(entity).try_insert(RopeLines {
+                lines: pieces.ropes.clone(),
+                materials: materials.clone(),
+                uv_tile,
+            });
+            std::borrow::Cow::Owned(pieces.without_rope_tubes())
+        } else {
+            commands.entity(entity).try_remove::<RopeLines>();
+            std::borrow::Cow::Borrowed(pieces)
+        }
+    }
+}
+
 /// A entidade já tem a malha; o número é o que a gerou.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FenceBuilt(pub u64);
@@ -219,7 +259,9 @@ fn build_fences(
     mut standard: ResMut<Assets<StandardMaterial>>,
     fences: Query<(Entity, &FenceSpec, Option<&Name>, &GlobalTransform)>,
     parts: Query<(Entity, &ChildOf), With<FencePart>>,
+    dynamic: Option<Res<DynamicRopes>>,
 ) {
+    let dynamic = dynamic.is_some_and(|d| d.0);
     let defaults = settings_of(&settings);
     for _ in 0..defaults.batch.max(1) {
         let Some(entity) = queue.pop(entities) else {
@@ -267,7 +309,8 @@ fn build_fences(
             };
             handles = [Some(primary), Some(secondary), Some(iron)];
         }
-        for (slot, surface) in mesh::build(&fence, &style) {
+        let drawn = RopeLines::publish(&mut commands, entity, dynamic, &fence, &handles, style.tile_m);
+        for (slot, surface) in mesh::build(&drawn, &style) {
             let label = match slot {
                 layout::Slot::Primary => "madeira",
                 layout::Slot::Secondary => "varas",
@@ -279,6 +322,13 @@ fn build_fences(
                 FencePart,
                 Transform::default(),
                 Visibility::default(),
+                // Pela caixa da malha: os pontos de uma cerca são do mundo e a
+                // entidade fica na origem (0,0,0) — pela translação, uma cerca
+                // a 3 km da origem nunca se via e as perto dela sempre.
+                bevy::camera::visibility::VisibilityRange {
+                    use_aabb: true,
+                    ..bevy::camera::visibility::VisibilityRange::abrupt(0.0, 240.0)
+                },
                 Mesh3d(meshes.add(surface.to_mesh())),
             ));
             if let Some(handle) = &handles[slot as usize] {
@@ -332,7 +382,7 @@ fn forget_fences(
     for entity in &gone {
         if built.contains(*entity) {
             let mut target = commands.entity(*entity);
-            target.remove::<FenceBuilt>();
+            target.remove::<(FenceBuilt, RopeLines)>();
             #[cfg(feature = "physics")]
             {
                 target.remove::<(avian3d::prelude::Collider, FenceCollider)>();
@@ -420,6 +470,12 @@ pub fn collider_pieces(fence: &FenceLayout, style: &FenceStyle, mode: ColliderMo
                 Vec3::new(length, top - bottom + 0.02, a.depth.max(b.depth).max(0.2)),
             )
         };
+        // Postes encostados (vão mais curto do que as duas meias-larguras) ou
+        // postes baixos davam ao portão uma caixa de medida negativa: o
+        // `Collider::cuboid` aceitava-a e a AABB nascia invertida.
+        if size.min_element() <= 0.01 || !size.is_finite() {
+            continue;
+        }
         out.push((center, rotation, size));
     }
     out
@@ -463,6 +519,15 @@ mod tests {
         open.gate_open_deg = 90.0;
         let opened = collider_pieces(&layout, &open, ColliderMode::Segment);
         assert!(opened[2].0.z > 0.8, "a folha saiu para o lado: {:?}", opened[2].0);
+    }
+
+    #[test]
+    fn portao_entre_postes_encostados_nao_da_caixa_negativa() {
+        let style = gate();
+        let layout = fence("0 0 0.12 0", &style);
+        for (_, _, size) in collider_pieces(&layout, &style, ColliderMode::Segment) {
+            assert!(size.min_element() > 0.0, "caixa de medida inválida: {size:?}");
+        }
     }
 
     #[test]

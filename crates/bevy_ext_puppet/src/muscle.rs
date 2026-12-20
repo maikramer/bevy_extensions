@@ -176,6 +176,7 @@ pub fn apply_muscles(
             muscle.damping = d;
             muscle.max_torque = unit
                 * part.max_torque_coeff()
+                * neuro.motor[part.limb() as usize].torque_scale()
                 * strength
                 * drive.stiffness.max(drive.damping).max(0.2);
             muscle.twist_scale = part.twist_stiffness_scale();
@@ -189,7 +190,7 @@ pub fn apply_muscles(
 
             // Gravity compensation: a hanging subtree is held up by
             // feed-forward, so tracking does not sag under its weight.
-            if !grounded_child && drive.spring && state.mode != PuppetMode::Dead {
+            if !grounded_child && drive.spring && !matches!(state.mode, PuppetMode::Down | PuppetMode::Dead) {
                 let mut moment = Vec3::ZERO;
                 for q in PuppetPart::ALL {
                     if child_side(q) {
@@ -246,6 +247,27 @@ pub fn apply_muscles(
             torque[a.index()] += *t;
         }
 
+        // Dissipate residual motion on support. Limit this to grounded
+        // settling so gravity and a fresh airborne impulse stay untouched.
+        if (state.mode == PuppetMode::Down || state.trunk_contact > 0.08)
+            && sense.body_supported()
+        {
+            // Resist slow sliding more strongly once down. Bound the
+            // tangential correction by friction, so a new push can still
+            // break the contact and a slick surface still permits sliding.
+            let down = state.mode == PuppetMode::Down;
+            let normal = sense.ground_normal;
+            let limit = config.friction.max(0.0) * sense.g * normal.dot(sense.up).max(0.0);
+            let decay = |rate: f32| (1.0 - (-rate * dt).exp()) / dt;
+            let drag = decay(if down { 40.0 } else { 9.0 });
+            let spin = decay(if down { 20.0 } else { 9.0 });
+            for (i, b) in sense.bodies.iter().enumerate() {
+                let tangent = b.lin_vel.reject_from(normal);
+                force[i] -= (tangent * drag).clamp_length_max(limit) * b.mass;
+                torque[i] -= b.inertia * b.ang_vel * spin;
+            }
+        }
+
         // ---- Pins ----------------------------------------------------------
         let omega = std::f32::consts::TAU * config.pin_frequency;
         for part in PuppetPart::ALL {
@@ -257,8 +279,10 @@ pub fn apply_muscles(
             let b = sense.bodies[i];
             let k = w * omega * omega;
             let d = 2.0 * omega * w.sqrt();
-            // Linear: towards the target position (body origin = bone).
-            let err = targets.world_pos[i] - b.pos;
+            // Linear velocity and force both refer to the mass centre.
+            let offset = rig.parts[i].com_local;
+            let err = (targets.world_pos[i] - b.pos)
+                + (targets.world_rot[i] * offset - b.rot * offset);
             let vel = b.lin_vel - targets.lin_vel[i];
             let acc = stable_pd(k, d, 1.0, err, vel, dt);
             force[i] += b.mass * (acc + sense.up * sense.g * w);
@@ -266,6 +290,21 @@ pub fn apply_muscles(
             let rerr = shortest(targets.world_rot[i] * b.rot.inverse()).to_scaled_axis();
             let rvel = b.ang_vel - targets.ang_vel[i];
             torque[i] += stable_pd_tensor(k, d, b.inertia, rerr, rvel, dt);
+        }
+
+        // During the physical rise the pins guide the limbs, but only
+        // ground support can lift the whole rig. Subtract one common
+        // acceleration so relative motion and torque about the CoM survive.
+        if state.mode == PuppetMode::GettingUp
+            && config.physical_getup
+            && sense.feet_down() == 0
+            && !sense.body_supported()
+        {
+            let lift = force.iter().sum::<Vec3>().dot(sense.up).max(0.0);
+            let accel = sense.up * (lift / sense.total_mass);
+            for (f, body) in force.iter_mut().zip(&sense.bodies) {
+                *f -= body.mass * accel;
+            }
         }
 
         for part in PuppetPart::ALL {
@@ -360,6 +399,11 @@ pub fn accumulate_virtual_joint_torques(
             if !hand_touch && !fore_touch {
                 return;
             }
+            // If the palm grazes a wall while the forearm supports the
+            // chest, transmit lift through the forearm. A wall brace can
+            // still use the palm when the desired force points off the wall.
+            let hand_touch = hand_touch && (!fore_touch
+                || vf.force.dot(sense.contact_normal(hand)) >= vf.force.dot(sense.contact_normal(lower)));
             // Contact normal points from the wall/floor into the arm.
             let surf_n = if hand_touch {
                 sense.contact_normal(hand)
@@ -459,7 +503,7 @@ mod tests {
             com: Vec3::new(0.0, 1.0, 0.0),
             ..Default::default()
         };
-        sense.contacts[PuppetPart::FootL.index()] = true;
+        sense.supported[PuppetPart::FootL.index()] = true;
         sense.bodies[PuppetPart::FootL.index()].pos = Vec3::new(-0.1, 0.05, 0.0);
         sense.bodies[PuppetPart::CalfL.index()].pos = Vec3::new(-0.1, 0.45, -0.15);
         sense.bodies[PuppetPart::ThighL.index()].pos = Vec3::new(-0.1, 0.90, 0.0);
@@ -473,6 +517,7 @@ mod tests {
             muscle: None,
             path: Vec::new(),
             mass: 1.0,
+            com_local: Vec3::ZERO,
             length: 0.45,
             radius: 0.05,
             axis_local: Vec3::NEG_Y,

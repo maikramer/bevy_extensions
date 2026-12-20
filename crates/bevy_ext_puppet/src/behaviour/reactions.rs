@@ -20,6 +20,45 @@ use super::{Behaviour, BehaviourCtx, BehaviourStatus, JointTarget, PuppetRequest
 use crate::ik::{aim, smooth, smootherstep, solve_arm_ik};
 use crate::part::{BodyZone, Limb, PuppetPart, Side};
 
+/// Stretch feedback on the struck joint first, then coordinated braking
+/// along the arm. Only damp existing relative motion, never add an impulse.
+fn arm_reflex(
+    ctx: &BehaviourCtx,
+    out: &mut PuppetRequests,
+    struck: PuppetPart,
+    elapsed: f32,
+    delay: f32,
+    envelope: f32,
+    stiffness: f32,
+) {
+    let BodyZone::Arm(side) = struck.zone() else { return };
+    let deviation = |p: PuppetPart| {
+        let parent = p.parent().unwrap();
+        let rest = ctx.rot(parent) * ctx.targets.local[p.index()];
+        let delta = crate::pose::shortest(ctx.rot(p) * rest.inverse()).to_scaled_axis();
+        let speed = ctx.sense.body(p).ang_vel - ctx.sense.body(parent).ang_vel;
+        // Positive radial speed means the joint is moving away from the clip.
+        let stretch = delta.length() + 0.035 * speed.dot(delta.normalize_or_zero()).max(0.0);
+        smooth(stretch / 0.14)
+    };
+    let short = smooth((elapsed - delay.min(0.025)) / 0.020);
+    let long = smooth((elapsed - delay) / 0.035);
+    let chain = Limb::arm(side);
+    let response = envelope * ctx.neuro.motor[chain as usize].torque_scale();
+    let local = deviation(struck);
+    for &part in chain.parts() {
+        let gain = if part == struck {
+            0.42 * short * local
+        } else {
+            0.27 * long * local.max(deviation(part))
+        };
+        out.joint_weighted(
+            part, JointTarget::Animation, stiffness, 1.0 + response * gain,
+            priority::GAZE, 1.0,
+        );
+    }
+}
+
 /// Type of impact striking the body (modulates sharpness, whip, and guard reflex).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
 pub enum HitKind {
@@ -53,6 +92,7 @@ pub struct HitReaction {
     pub reaction_delay: f32,
     t: f32,
     stacks: u32,
+    localized: bool,
 }
 
 impl HitReaction {
@@ -71,6 +111,7 @@ impl HitReaction {
             reaction_delay: 0.065,
             t: 0.0,
             stacks: 1,
+            localized: false,
         }
     }
 
@@ -117,9 +158,52 @@ impl HitReaction {
         self.stacks = self.stacks.saturating_add(1);
         self.severity = (self.severity * 0.45 + severity.clamp(0.0, 1.0) * 0.85).clamp(0.0, 1.0);
         self.partial = self.partial && partial;
+        self.localized = false;
         // Brief fresh passive yield, then deeper compounded recoil.
         self.t = 0.0;
         self.duration = (0.52 + 0.46 * self.severity).min(1.15);
+    }
+
+    pub(crate) fn localize(&mut self) {
+        self.localized = true;
+        self.duration = 0.26 + 0.19 * self.severity.min(0.65);
+    }
+
+    /// A single contact already imparted its impulse to the solver. Let
+    /// the struck chain yield, then bias the trunk about the actual lever.
+    /// No second external force or scripted flail.
+    fn contact_response(&self, ctx: &BehaviourCtx, out: &mut PuppetRequests) {
+        use PuppetPart::*;
+        out.contact_part = Some(self.part);
+        let u = self.t / self.duration;
+        let strength = (self.severity / 0.24).clamp(0.0, 1.0);
+        let give = strength.sqrt() * (1.0 - smooth(u));
+        let limb = self.part.limb();
+        let trunk = if matches!(self.part.zone(), BodyZone::Leg(_)) { 0.18 } else { 0.42 };
+        for (p, weight) in [(SpineLower, trunk * 0.65), (SpineUpper, trunk), (Head, 0.20)] {
+            out.show_physics_part(p, weight * give);
+            out.limit_pin(p, 1.0 - 1.35 * weight * give);
+        }
+        if limb != Limb::Spine {
+            out.show_physics(limb, 0.48 * give);
+            out.limit_pins(limb, 1.0 - 0.68 * give);
+        }
+        out.show_physics_part(self.part, 0.62 * give);
+        out.limit_pin(self.part, 1.0 - 0.82 * give);
+
+        arm_reflex(ctx, out, self.part, self.t, self.reaction_delay, give, 1.0);
+        let reflex = smooth((self.t - self.reaction_delay) / 0.055) * (1.0 - smooth(u));
+        let point = ctx.pos(self.part) + ctx.rot(self.part) * self.local_offset;
+        let lever = (point - ctx.pos(SpineLower)) / ctx.rig.height.max(0.1);
+        let moment = lever.cross(self.direction);
+        let bend = ctx.sense.up.cross(self.direction) * 0.12 + moment * 0.75;
+        let turn = bend.clamp_length_max(0.30) * (strength * reflex);
+        for (part, fraction) in [(SpineLower, 0.38), (SpineUpper, 0.62), (Head, -0.20)] {
+            let parent = ctx.rot(part.parent().unwrap());
+            let local = Quat::from_scaled_axis(parent.inverse() * turn * fraction)
+                * ctx.targets.local[part.index()];
+            out.joint(part, JointTarget::Local(local.normalize()), 2.2, priority::REACTION);
+        }
     }
 }
 
@@ -136,6 +220,10 @@ impl Behaviour for HitReaction {
         self.t += ctx.dt;
         if self.t >= self.duration {
             return BehaviourStatus::Done;
+        }
+        if self.partial && self.localized {
+            self.contact_response(ctx, out);
+            return BehaviourStatus::Running;
         }
         let delay = self.reaction_delay.min(self.duration * 0.25);
         let u_total = (self.t / self.duration).clamp(0.0, 1.0);
@@ -690,6 +778,43 @@ impl Behaviour for ArmsWindmill {
             out.joint_weighted(upper, JointTarget::World(ur), self.stiffness, 1.0, priority::REACTION, w);
             out.joint_weighted(lower, JointTarget::World(lr), self.stiffness, 1.0, priority::REACTION, w);
         }
+        BehaviourStatus::Running
+    }
+}
+
+/// Yield at the elbow, then return to the authored guard. Keep locomotion,
+/// the opposite hand and the actor's damage reaction independent of the block.
+pub(crate) struct GuardRecoil {
+    side: Side,
+    elapsed: f32,
+}
+
+impl GuardRecoil {
+    pub fn new(side: Side) -> Self {
+        Self { side, elapsed: 0.0 }
+    }
+}
+
+impl Behaviour for GuardRecoil {
+    fn name(&self) -> &'static str {
+        "guard_recoil"
+    }
+
+    fn update(&mut self, ctx: &BehaviourCtx, out: &mut PuppetRequests) -> BehaviourStatus {
+        self.elapsed += ctx.dt;
+        if self.elapsed >= 0.26 || ctx.state.mode != crate::state::PuppetMode::Animated {
+            return BehaviourStatus::Done;
+        }
+        let yield_weight = 1.0 - smootherstep((self.elapsed - 0.045) / 0.215);
+        let arm = Limb::arm(self.side);
+        out.limit_pins(arm, 1.0 - 0.92 * yield_weight);
+        out.show_physics(arm, 0.88 * yield_weight);
+        out.show_physics_part(PuppetPart::SpineUpper, 0.30 * yield_weight);
+        out.limit_pin(PuppetPart::SpineUpper, 1.0 - 0.45 * yield_weight);
+        arm_reflex(
+            ctx, out, PuppetPart::lower_arm(self.side), self.elapsed, ctx.config.reaction_delay,
+            yield_weight, 1.0 - 0.7 * yield_weight,
+        );
         BehaviourStatus::Running
     }
 }

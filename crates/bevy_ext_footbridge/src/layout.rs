@@ -297,7 +297,6 @@ pub fn layout(
         style,
         frame,
         ground,
-        follow,
     };
     builder.deck();
     Ok(out)
@@ -313,7 +312,6 @@ struct Builder<'a> {
     style: &'a BridgeStyle,
     frame: &'a FenceFrame,
     ground: Ground<'a>,
-    follow: bool,
 }
 
 impl Builder<'_> {
@@ -454,7 +452,9 @@ impl Builder<'_> {
         let limit = if rope { style.width - 0.044 } else { style.width.max(0.2) };
         let (lo, hi) = (style.plank_length.x.min(style.plank_length.y), style.plank_length.x.max(style.plank_length.y));
         let (length, shift) = if rope {
-            (self.rng.range(lo, hi).clamp(0.2, limit), self.rng.sym(0.02))
+            // `width` < 0,244 (editável no painel) punha `limit` abaixo de 0,2
+            // e o `clamp` entrava em pânico.
+            (self.rng.range(lo, hi).clamp(0.2, limit.max(0.2)), self.rng.sym(0.02))
         } else {
             (limit + self.rng.sym(0.008), 0.0)
         };
@@ -622,7 +622,11 @@ impl Builder<'_> {
                     let sample = |t: f32| from.lerp(to, t) - Vec3::Y * (droop * (std::f32::consts::PI * t).sin());
                     let samples = 24;
                     let path: Vec<Vec3> = (0..=samples).map(|step| sample(step as f32 / samples as f32)).collect();
+                    let before = self.pieces.tubes.len();
                     self.tube(path, vec![radius; samples + 1], sides, slot);
+                    if self.pieces.tubes.len() > before {
+                        self.pieces.record_rope(from, to, droop, radius, sides.clamp(3, 16), slot);
+                    }
                     for mirrored in [false, true] {
                         let points: Vec<Vec3> = [0.0, 0.02, 0.05, 0.08, 0.1]
                             .iter()

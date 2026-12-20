@@ -71,6 +71,10 @@ pub struct PuppetSense {
     pub bodies: [BodyState; PART_COUNT],
     /// Whether each part touches a solid (non-sensor) surface other than its own puppet.
     pub contacts: [bool; PART_COUNT],
+    /// Contacts facing against gravity, tracked separately from walls and ceilings.
+    pub supported: [bool; PART_COUNT],
+    /// Filtered fractions of vertical foot impulse, left/right. Both zero in flight.
+    pub foot_load: [f32; 2],
     /// Outward contact normal pointing from the world surface into each contacting part.
     pub contact_normals: [Vec3; PART_COUNT],
     /// Impulse-weighted world contact point for each contacting part.
@@ -87,6 +91,8 @@ pub struct PuppetSense {
     pub peak_impact_speed: f32,
     pub com: Vec3,
     pub com_vel: Vec3,
+    /// Smoothed motion of the solved centre, including floor corrections.
+    pub com_motion: Vec3,
     /// Smoothed CoM linear acceleration (m/s², vestibular otolith signal).
     pub com_accel: Vec3,
     /// Smoothed Head linear acceleration (m/s², vestibular jolt).
@@ -111,6 +117,8 @@ pub struct PuppetSense {
     pub ground_clearance: f32,
     /// Terrain surface probed ahead at the predicted capture/step landing location.
     pub ahead_ground: Option<SurfaceProbe>,
+    /// First walkable surface on the falling torso's path (not the floor under the feet).
+    pub landing: Option<SurfaceProbe>,
     /// Nearby steep wall or obstacle ahead in velocity/fall direction (for [`crate::behaviour::WallBrace`]).
     pub nearby_wall: Option<SurfaceProbe>,
     /// Real Center of Pressure (horizontal) weighted by foot normal impulses.
@@ -123,7 +131,7 @@ pub struct PuppetSense {
     pub foot_ang_speeds: [f32; 2],
     /// Support polygon (convex, counter-clockwise) on the ground plane, in
     /// horizontal coordinates (world X/Z for Y-up gravity). Empty when
-    /// no foot touches anything.
+    /// neither foot bears weight.
     pub support: Vec<Vec2>,
     /// Horizontal centre of the support polygon (or between the feet).
     pub support_centre: Vec2,
@@ -144,7 +152,7 @@ pub struct PuppetSense {
     pub heading: Vec3,
     /// Chest facing dot `up`: `+1` = supine (face-up), `-1` = prone (face-down), `0` = upright/side.
     pub face_up_dot: f32,
-    /// Continuous seconds spent completely airborne (`feet_down == 0 && !body_touching`).
+    /// Continuous seconds spent completely airborne (`feet_down == 0 && !body_supported`).
     pub free_fall_time: f32,
     /// Exact ballistic time-to-impact (s) of the torso onto `ground` (`+inf` in zero-g).
     pub predicted_impact_time: f32,
@@ -164,6 +172,8 @@ impl Default for PuppetSense {
         Self {
             bodies: [BodyState::default(); PART_COUNT],
             contacts: [false; PART_COUNT],
+            supported: [false; PART_COUNT],
+            foot_load: [0.0; 2],
             contact_normals: [Vec3::ZERO; PART_COUNT],
             contact_points: [Vec3::ZERO; PART_COUNT],
             contact_impulses: [0.0; PART_COUNT],
@@ -173,6 +183,7 @@ impl Default for PuppetSense {
             peak_impact_speed: 0.0,
             com: Vec3::ZERO,
             com_vel: Vec3::ZERO,
+            com_motion: Vec3::ZERO,
             com_accel: Vec3::ZERO,
             head_accel: Vec3::ZERO,
             angular_momentum: Vec3::ZERO,
@@ -186,6 +197,7 @@ impl Default for PuppetSense {
             foot_normals: [Vec3::Y; 2],
             ground_clearance: 0.0,
             ahead_ground: None,
+            landing: None,
             nearby_wall: None,
             cop: Vec2::ZERO,
             stance: StanceState::Flight,
@@ -238,24 +250,23 @@ impl PuppetSense {
     }
 
     pub fn foot_down(&self, side: Side) -> bool {
-        self.touching(PuppetPart::foot(side))
+        self.supported[PuppetPart::foot(side).index()]
     }
 
-    /// Number of feet on something.
+    /// Number of feet in supporting contact.
     pub fn feet_down(&self) -> usize {
         [Side::Left, Side::Right].iter().filter(|s| self.foot_down(**s)).count()
     }
 
     /// Whether the puppet is in sustained airborne free-fall well above the ground.
     pub fn is_high_fall(&self, rig_height: f32) -> bool {
-        if self.g <= 1e-3 || self.feet_down() > 0 || self.body_touching() {
+        if self.g <= 1e-3 || self.feet_down() > 0 || self.body_supported() {
             return false;
         }
         let falling_down = self.com_vel.dot(self.up) < -0.6;
         self.ground_clearance > 0.85 * rig_height
             || (falling_down
                 && self.free_fall_time > 0.18
-                && self.predicted_impact_time.is_finite()
                 && self.predicted_impact_time > 0.42)
     }
 
@@ -302,6 +313,13 @@ impl PuppetSense {
     /// Speed of the centre of mass in the horizontal plane.
     pub fn horizontal_speed(&self) -> f32 {
         self.com_vel.reject_from(self.up).length()
+    }
+
+    /// A wall can stop a fall horizontally without arresting the descent.
+    pub fn body_supported(&self) -> bool {
+        PuppetPart::ALL.iter().any(|p| {
+            self.supported[p.index()] && !matches!(p, PuppetPart::FootL | PuppetPart::FootR)
+        })
     }
 
     /// Whether any part other than the feet (and the calves) touches something:
@@ -462,6 +480,7 @@ pub fn sense_puppets(
     )>,
     puppet_bodies: Query<&PuppetBody>,
     sensors: Query<(), With<Sensor>>,
+    layers: Query<&CollisionLayers>,
 ) {
     let gv = gravity.map(|g| g.0).unwrap_or(Vec3::NEG_Y * 9.81);
     let g = gv.length();
@@ -484,6 +503,10 @@ pub fn sense_puppets(
         // Per-foot impulse-weighted CoP accumulators.
         let mut cop_acc = Vec3::ZERO;
         let mut cop_w = 0.0_f32;
+        let mut loads = [0.0; 2];
+        let mut normals = [Vec3::ZERO; 2];
+        let mut pts = Vec::with_capacity(8);
+        s.supported.fill(false);
 
         for part in PuppetPart::ALL {
             let i = part.index();
@@ -550,9 +573,19 @@ pub fn sense_puppets(
                         n_acc += n * w;
                         p_acc += pt.point * w;
                         w_sum += w;
-                        if matches!(part, PuppetPart::FootL | PuppetPart::FootR) && n.dot(up) > 0.25 {
-                            cop_acc += pt.point * w;
-                            cop_w += w;
+                        let vertical = n.dot(up);
+                        if vertical > 0.45 {
+                            s.supported[i] = true;
+                            if matches!(part, PuppetPart::FootL | PuppetPart::FootR) {
+                                // A tilted sole or a ledge carries weight only over the
+                                // actual contact patch. Keep wall impacts out of the CoP.
+                                let foot = part.side().unwrap().index();
+                                let load = imp * vertical;
+                                loads[foot] += load;
+                                normals[foot] += n * w;
+                                cop_acc += pt.point * load;
+                                cop_w += load;
+                            }
                         }
                     }
                 }
@@ -595,8 +628,17 @@ pub fn sense_puppets(
             continue;
         }
         s.total_mass = mass;
+        let previous = s.com;
         s.com = com / mass;
         s.com_vel = com_vel / mass;
+        // Floor projection changes positions without changing the velocity
+        // reported by the solver. Measure net travel across several steps.
+        s.com_motion = if s.steps == 0 {
+            s.com_vel
+        } else {
+            let delta = (s.com - previous) / s.dt;
+            s.com_motion.lerp(delta, 1.0 - (-s.dt / 0.10).exp())
+        };
         s.peak_impact_part = peak_part;
         s.peak_impact_impulse = peak_imp;
         s.peak_impact_speed = peak_spd;
@@ -637,7 +679,6 @@ pub fn sense_puppets(
         };
 
         // Support polygon, foot normals, and foot stability diagnostics.
-        let mut pts = Vec::new();
         let mut lowest = f32::INFINITY;
         let mut lowest_contact = f32::INFINITY;
         let mut floor_normal_acc = Vec3::ZERO;
@@ -645,8 +686,8 @@ pub fn sense_puppets(
             let foot = PuppetPart::foot(side);
             let fi = foot.index();
             let b = s.bodies[fi];
-            let local_n = if s.contacts[fi] && s.contact_normals[fi].dot(up) > 0.35 {
-                let n = clamp_normal_tilt(s.contact_normals[fi], up, 0.62);
+            let local_n = if s.foot_down(side) {
+                let n = clamp_normal_tilt(normals[side.index()].normalize_or(up), up, 0.62);
                 floor_normal_acc += n;
                 n
             } else {
@@ -656,13 +697,19 @@ pub fn sense_puppets(
             let sole_up = (b.rot * rig.part(foot).up_local).normalize_or(up);
             s.foot_tilts[side.index()] = sole_up.angle_between(local_n);
             s.foot_ang_speeds[side.index()] = b.ang_vel.length();
-            for corner in rig.part(foot).sole_local {
-                let w = b.pos + b.rot * corner;
-                let h = w.dot(up);
-                lowest = lowest.min(h);
-                if s.contacts[fi] {
-                    lowest_contact = lowest_contact.min(h);
-                    pts.push(s.flat(w));
+            let sole = rig.part(foot).sole_local.map(|corner| b.pos + b.rot * corner);
+            let low = sole.iter().map(|p| p.dot(up)).fold(f32::INFINITY, f32::min);
+            lowest = lowest.min(low);
+            if s.foot_down(side) {
+                lowest_contact = lowest_contact.min(low);
+                // The manifold may contain only one point even for a nearly
+                // flat foot. The ankle can roll the sole down a little. Clip
+                // the part of a raised heel/toe beyond that range.
+                let plane = sole.iter().map(|p| p.dot(local_n)).fold(f32::INFINITY, f32::min);
+                for p in sole {
+                    if p.dot(local_n) <= plane + 0.028 * rig.height {
+                        pts.push(s.flat(p));
+                    }
                 }
             }
         }
@@ -673,13 +720,34 @@ pub fn sense_puppets(
             (false, false) => StanceState::Flight,
         };
 
+        // Filter only in double support. A swinging foot must lose its
+        // load immediately, even at low physics tick rates.
+        s.foot_load = match s.stance {
+            StanceState::Left => [1.0, 0.0],
+            StanceState::Right => [0.0, 1.0],
+            StanceState::Flight => [0.0; 2],
+            StanceState::Double => {
+                let prev = if s.foot_load == [0.0; 2] { 0.5 } else { s.foot_load[0] };
+                let left = if cop_w > 1e-4 {
+                    prev.lerp(loads[0] / cop_w, 1.0 - (-s.dt / 0.065).exp())
+                } else {
+                    prev
+                };
+                [left, 1.0 - left]
+            }
+        };
+
         // ---- Environmental spatial probes (ground, slopes, walls) -----------
         let pelvis = s.bodies[PuppetPart::Pelvis.index()];
         let chest = s.bodies[PuppetPart::SpineUpper.index()];
         let pelvis_h = pelvis.pos.dot(up);
-        let filter = SpatialQueryFilter::from_mask(config.layers().filters);
+        // SpatialQueryFilter tests memberships only. Honor the other
+        // collider's filters too (e.g. an NPC's own locomotion capsule).
+        let own_layers = config.layers();
+        let filter = SpatialQueryFilter::from_mask(own_layers.filters);
         let not_self_or_sensor = |e: Entity| {
             !sensors.contains(e)
+                && layers.get(e).is_ok_and(|other| own_layers.interacts_with(*other))
                 && puppet_bodies
                     .get(e)
                     .map_or(true, |b| Some(b.puppet) != owner)
@@ -738,7 +806,7 @@ pub fn sense_puppets(
         s.ground_normal = ground_normal;
 
         // Free-fall timer and exact ballistic time-to-impact.
-        let airborne_now = s.feet_down() == 0 && !s.body_touching();
+        let airborne_now = s.feet_down() == 0 && !s.body_supported();
         s.free_fall_time = if airborne_now { s.free_fall_time + s.dt } else { 0.0 };
         if g > 1e-3 {
             let torso_h = (s.com.dot(up) - s.ground - 0.24 * rig.height).max(0.0);
@@ -751,6 +819,40 @@ pub fn sense_puppets(
             }
         } else {
             s.predicted_impact_time = f32::INFINITY;
+        }
+
+        // A straight down probe misses steps and shelves in the flight path.
+        // Sweep a point below the COM along a short, piecewise ballistic arc.
+        // Leave stance, support and root correction on the actual ground.
+        if airborne_now && down_hit.is_none() && g > 1e-3 {
+            s.predicted_impact_time = f32::INFINITY;
+        }
+        s.landing = None;
+        if state.mode == PuppetMode::Falling && airborne_now && g > 1e-3 {
+            let start = s.com - up * (0.24 * rig.height);
+            let mut from = start;
+            const STEP: f32 = 0.12;
+            for i in 1..=4 {
+                let t = i as f32 * STEP;
+                let to = start + s.com_vel * t - up * (0.5 * g * t * t);
+                let Ok((dir, len)) = Dir3::new_and_length(to - from) else { break };
+                if let Some(hit) = spatial.cast_ray_predicate(
+                    from, dir, len, false, &filter, &not_self_or_sensor,
+                ) {
+                    if hit.normal.dot(up) > 0.45 && dir.dot(hit.normal) < 0.0 {
+                        let point = from + *dir * hit.distance;
+                        s.landing = Some(SurfaceProbe {
+                            point,
+                            normal: hit.normal,
+                            distance: point.distance(start),
+                            entity: Some(hit.entity),
+                        });
+                        s.predicted_impact_time = t - STEP + STEP * (hit.distance / len);
+                    }
+                    break;
+                }
+                from = to;
+            }
         }
 
         s.steps = s.steps.saturating_add(1);
