@@ -97,7 +97,7 @@ pub(crate) fn refresh(
         None => "Sem ElementsSettings nesta cena (abre o world.bsn).".to_string(),
         Some(s) => {
             let hour = s.start_hour.rem_euclid(24.0);
-            let elevation = s.sun_direction(hour).y.asin().to_degrees();
+            let elevation = s.sun_direction(hour).y.clamp(-1.0, 1.0).asin().to_degrees();
             let minutes = (hour * 60.0).round() as u32;
             format!(
                 "{:02}:{:02} · {:02}/{:02}/{} · {:.1}°{} · clima {} · ×{:.0}\n\
@@ -138,7 +138,7 @@ fn drive_sun_preview(
         return;
     };
     let dir = settings.sun_direction(settings.start_hour);
-    let elevation = dir.y.asin().to_degrees();
+    let elevation = dir.y.clamp(-1.0, 1.0).asin().to_degrees();
     // Crepúsculo: a luz cai até 6° abaixo do horizonte e aquece.
     let day = ((elevation + 6.0) / 16.0).clamp(0.0, 1.0);
     let warm = (1.0 - (elevation / 25.0).clamp(0.0, 1.0)).powf(1.5);

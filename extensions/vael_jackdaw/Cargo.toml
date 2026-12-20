@@ -1,6 +1,6 @@
 [package]
 name = "vael_jackdaw"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2024"
 rust-version = "1.97.1"
 description = "Jackdaw editor extension for Vael: environment (bevy_elements), post-processing and flora (bevy_flora) panels with viewport previews"
@@ -31,4 +31,4 @@ bevy_flora = { version = "0.48", path = "../../vendor/bevy_flora" }
 # Primitivas procedurais do mundo: a MESMA conversão do jogo (shape, preset,
 # gradiente por vértices), para o viewport não mentir sobre o look final.
 bevy_ext_gradmesh = { path = "../../crates/bevy_ext_gradmesh" }
-bevy_gradmesh = "=0.3.12"
+bevy_gradmesh = "=0.3.15"

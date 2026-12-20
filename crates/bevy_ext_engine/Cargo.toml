@@ -16,6 +16,10 @@ default = []
 # `dlss_wgpu` precisa do SDK da NVIDIA em compile-time (`DLSS_SDK`, ver
 # src/dlss.rs). Sem a feature o módulo reduz-se ao parser (testável em CI).
 dlss = ["bevy/dlss"]
+# Sombras suaves (PCSS): o orçamento de sombras (`ambient::light_budget_system`)
+# liga `soft_shadows_enabled` junto com o shadow map. Sem a feature o campo
+# não existe no `PointLight` do Bevy.
+experimental_pbr_pcss = ["bevy/experimental_pbr_pcss"]
 # O método `ScriptGameEvent::to_table` (evento → tabela Lua) precisa do
 # runtime mlua; o monólito liga esta feature, os consumidores sem host Luau
 # empilham/lêem eventos sem a tabela.

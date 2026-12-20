@@ -28,6 +28,7 @@ use crate::index::{SceneIndex, project_root};
 
 pub const WINDOW_ID: &str = "vael.assets";
 const WORLD_NODE: &str = "bevy_world_xml::bsn::WorldNode";
+const WORLD_ORIGIN: &str = "bevy_world_xml::bsn::WorldOrigin";
 /// Botões de modelo mostrados por categoria.
 const LIST_MAX: usize = 40;
 
@@ -597,6 +598,17 @@ fn place_copies(
                         .settings(history.clone())
                         .call();
                 }
+                // Instâncias de prefab (a vegetação dos módulos) fixam a
+                // identidade num `WorldOrigin`, que o loader usa antes da do
+                // `WorldNode`: a cópia herdava-o e as duas partilhavam a chave
+                // dos saves (cortar uma marcava as duas) e os specs. Sem ele,
+                // a origem da cópia deriva da sua posição na árvore.
+                let _ = world
+                    .operator("component.remove")
+                    .param("entity", copy)
+                    .param("type_path", WORLD_ORIGIN.to_string())
+                    .settings(history.clone())
+                    .call();
                 placed += 1;
             }
             placed

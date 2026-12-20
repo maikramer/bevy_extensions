@@ -93,6 +93,7 @@ impl bevy::app::Plugin for UiPlugin {
             .init_resource::<UiModalsOpen>()
             .init_resource::<UiTabs>()
             .init_resource::<widgets::UiFocusedInput>()
+            .init_resource::<widgets::UiBlurKey>()
             .init_resource::<widgets::UiTooltipLayer>()
             .init_resource::<gamepad::UiGamepadFocus>()
             .init_resource::<scale::UiUserScale>()

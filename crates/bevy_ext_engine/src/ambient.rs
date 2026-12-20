@@ -10,9 +10,7 @@
 
 use std::collections::HashMap;
 
-use bevy::animation::AnimationPlayer;
 use bevy::animation::graph::AnimationNodeIndex;
-use bevy::animation::transition::AnimationTransitions;
 use bevy::prelude::*;
 use bevy_ext_core::animation::CharacterAnimator;
 // Contratos: estados do mundo com TypePath congelado no postfx (`env`), o
@@ -171,6 +169,7 @@ pub fn light_budget_system(
     mut shadow_state: Query<&mut PointLight, With<AuthoredShadowLight>>,
     enabled: Res<PointShadowsEnabled>,
     clock: Option<Res<crate::worldsys::DayCycleState>>,
+    atmosphere: Option<Res<crate::worldsys::AtmosphereState>>,
 ) {
     *throttle -= time.delta_secs();
     if *throttle > 0.0 {
@@ -236,6 +235,7 @@ pub fn light_budget_system(
                 clock.dusk_minute,
             )
         })
+        .or_else(|| atmosphere.as_deref().map(|a| a.day.clamp(0.0, 1.0)))
         .unwrap_or(0.0);
     let any_shadow_on = shadow_state.iter().any(|light| light.shadow_maps_enabled);
     let daylight_limit = shadow_light_daylight_max()

@@ -59,7 +59,7 @@ use bevy::prelude::*;
 use bevy_ext_core::ScriptToast;
 use bevy_mod_scripting::core::BMSScriptingInfrastructurePlugin;
 use bevy_mod_scripting::prelude::*;
-use mlua::{IntoLua, Lua};
+use mlua::{Function, IntoLua, Lua};
 
 pub use commands::{ScriptCommand, ScriptCommandMessage};
 pub use components::{
@@ -2889,6 +2889,84 @@ fn install_viber_api_with(
         })?,
     )?;
 
+    // viber.sculpt(kind, x, y, z, radius[, opts]) — escultura volumétrica:
+    // `kind` "dig" (tira rocha: túnel, buraco) ou "fill" (põe rocha). `opts`:
+    // `to = {x, y, z}` faz uma cápsula até esse ponto (túnel), `rough = 0..0.45`
+    // dá à parede o aspeto de rocha partida. Aplicada na `VoxelEditQueue`.
+    let sculpt_globals = globals.clone();
+    viber.set(
+        "sculpt",
+        lua.create_function(
+            move |_, (kind, x, y, z, radius, opts): (String, f32, f32, f32, f32, Option<mlua::Table>)| {
+                let dig = match kind.as_str() {
+                    "dig" => true,
+                    "fill" => false,
+                    _ => {
+                        return Err(mlua::Error::runtime(format!(
+                            "viber.sculpt: kind inválido '{kind}' (dig/fill)"
+                        )));
+                    }
+                };
+                let a = Vec3::new(x, y, z);
+                if !a.is_finite() || !radius.is_finite() || radius <= 0.0 {
+                    return Err(mlua::Error::runtime("viber.sculpt: pos finita e radius > 0"));
+                }
+                let mut b = a;
+                let mut roughness = 0.0_f32;
+                if let Some(opts) = opts {
+                    if let Some(to) = opts.get::<Option<mlua::Table>>("to")? {
+                        b = Vec3::new(to.get("x")?, to.get("y")?, to.get("z")?);
+                        if !b.is_finite() {
+                            return Err(mlua::Error::runtime("viber.sculpt: `to` não finito"));
+                        }
+                    }
+                    roughness = opts.get::<Option<f32>>("rough")?.unwrap_or(0.0);
+                }
+                push_command(&sculpt_globals, commands::ScriptCommand::Sculpt {
+                    dig,
+                    a,
+                    b,
+                    radius,
+                    roughness,
+                });
+                Ok(())
+            },
+        )?,
+    )?;
+
+    // viber.terrain_raycast(ox, oy, oz, dx, dy, dz[, max]) -> hit | nil —
+    // primeira superfície do terreno ao longo do raio (alturas, grutas,
+    // falésias e a escultura viva). `hit = {x, y, z, nx, ny, nz, distance}`.
+    let raycast_globals = globals.clone();
+    viber.set(
+        "terrain_raycast",
+        lua.create_function(
+            move |lua, (ox, oy, oz, dx, dy, dz, max): (f32, f32, f32, f32, f32, f32, Option<f32>)| {
+                let origin = Vec3::new(ox, oy, oz);
+                let dir = Vec3::new(dx, dy, dz);
+                if !origin.is_finite() || !dir.is_finite() {
+                    return Err(mlua::Error::runtime(
+                        "viber.terrain_raycast: argumentos não finitos (NaN/inf)",
+                    ));
+                }
+                let max = max.unwrap_or(100.0).clamp(0.0, 1000.0);
+                let surfaces = raycast_globals.read().ok().and_then(|g| g.surfaces.clone());
+                let Some((p, n, d)) = surfaces.and_then(|s| s.raycast(origin, dir, max)) else {
+                    return Ok(None);
+                };
+                let hit = lua.create_table()?;
+                hit.raw_set("x", p.x)?;
+                hit.raw_set("y", p.y)?;
+                hit.raw_set("z", p.z)?;
+                hit.raw_set("nx", n.x)?;
+                hit.raw_set("ny", n.y)?;
+                hit.raw_set("nz", n.z)?;
+                hit.raw_set("distance", d)?;
+                Ok(Some(hit))
+            },
+        )?,
+    )?;
+
     // ── F7-b (fala/UI de texto/acessibilidade) ──────────────────────────
 
     // viber.say(texto[, segs][, orador]) — o jogo apresenta a fala; o
@@ -3217,7 +3295,52 @@ fn install_viber_api_with(
     // instala num nome é visível no outro. Os scripts migram para `vael.*`
     // por ondas; `viber.*` continua a funcionar.
     lua.globals().set("vael", viber.clone())?;
+    install_proxy_ipairs(lua)?;
     Ok(())
+}
+
+/// `ipairs` que atravessa os proxies do `vael.game()`.
+///
+/// O Luau é Lua 5.1: o `ipairs` de base lê a tabela crua e ignora o
+/// `__index`. Uma lista guardada no store partilhado (`g.lista = {…}`) é um
+/// proxy sem elementos crus, por isso `for _, v in ipairs(g.lista)` não dava
+/// uma volta — em silêncio — enquanto `#g.lista` e `pairs` funcionavam. Uma
+/// tabela sem metatable segue pelo `ipairs` original (sem custo); com
+/// metatable itera por `t[i]` até ao primeiro `nil`, como o 5.3+.
+fn install_proxy_ipairs(lua: &Lua) -> mlua::Result<()> {
+    const RAW: &str = "bevy_ext_luau.raw_ipairs";
+    // Idempotente: um segundo install na mesma VM não embrulha o embrulho.
+    let raw: Function = match lua.named_registry_value::<Option<Function>>(RAW)? {
+        Some(raw) => raw,
+        None => {
+            let raw: Function = lua.globals().get("ipairs")?;
+            lua.set_named_registry_value(RAW, raw.clone())?;
+            raw
+        }
+    };
+    let wrapped: Function = lua
+        .load(
+            r#"
+            local raw = ...
+            local getmetatable, type = getmetatable, type
+            local function step(t, i)
+              i = i + 1
+              local v = t[i]
+              if v ~= nil then
+                return i, v
+              end
+            end
+            return function(t)
+              if type(t) == "table" and getmetatable(t) ~= nil then
+                return step, t, 0
+              end
+              return raw(t)
+            end
+            "#,
+        )
+        .set_name("=bevy_ext_luau.ipairs")
+        .call(raw)?;
+    lua.globals().set("ipairs", wrapped)
 }
 
 /// Um valor Lua → JSON (o args de sinais/grupos viaja como JSON; a entrega
@@ -3283,6 +3406,27 @@ mod tests {
         install_viber_api_with(&lua, globals.clone(), store.clone())
             .expect("instala viber");
         (lua, globals, store)
+    }
+
+    #[test]
+    fn game_proxy_lista_aceita_ipairs_len_e_pairs() {
+        let (lua, _globals, _store) = vm();
+        let (n, sum, len, keys): (i64, i64, i64, i64) = lua
+            .load(
+                r#"
+                local g = viber.game()
+                g.lista = { 10, 20, 30 }
+                local l = g.lista
+                local n, sum = 0, 0
+                for _, v in ipairs(l) do n = n + 1; sum = sum + v end
+                local keys = 0
+                for _ in pairs(l) do keys = keys + 1 end
+                return n, sum, #l, keys
+                "#,
+            )
+            .eval()
+            .expect("lista no proxy");
+        assert_eq!((n, sum, len, keys), (3, 60, 3, 3));
     }
 
     #[test]
@@ -3849,6 +3993,82 @@ mod tests {
             .eval()
             .expect("sem surfaces");
         assert!(empty);
+    }
+
+    struct RaySurfaces;
+    impl crate::surfaces::SurfaceQueries for RaySurfaces {
+        fn ground_below(&self, _x: f32, _y: f32, _z: f32) -> Option<f32> {
+            None
+        }
+        fn ground_top(&self, _x: f32, _z: f32) -> Option<f32> {
+            None
+        }
+        fn on_road(&self, _x: f32, _z: f32) -> bool {
+            false
+        }
+        fn in_water(&self, _x: f32, _z: f32) -> bool {
+            false
+        }
+        fn nearest_road(&self, _x: f32, _z: f32) -> Option<crate::surfaces::RoadSample> {
+            None
+        }
+        fn road_at(&self, _s: f32) -> Option<crate::surfaces::RoadSample> {
+            None
+        }
+        fn raycast(&self, origin: Vec3, dir: Vec3, max: f32) -> Option<(Vec3, Vec3, f32)> {
+            // Chão plano a y = 0.
+            (dir.y < 0.0 && origin.y > 0.0)
+                .then(|| origin.y / -dir.y)
+                .filter(|t| *t <= max)
+                .map(|t| (origin + dir * t, Vec3::Y, t))
+        }
+    }
+
+    #[test]
+    fn sculpt_enfileira_o_traço_e_valida_os_argumentos() {
+        let (lua, globals, _store) = vm();
+        lua.load("viber.sculpt('dig', 1, 2, 3, 2.5, { to = { x = 5, y = 2, z = 3 }, rough = 0.3 })")
+            .exec()
+            .expect("sculpt");
+        match globals.write().expect("globals").commands.pop_front().expect("comando") {
+            commands::ScriptCommand::Sculpt { dig, a, b, radius, roughness } => {
+                assert!(dig);
+                assert_eq!(a, Vec3::new(1.0, 2.0, 3.0));
+                assert_eq!(b, Vec3::new(5.0, 2.0, 3.0));
+                assert_eq!(radius, 2.5);
+                assert_eq!(roughness, 0.3);
+            }
+            other => panic!("esperava Sculpt, veio {other:?}"),
+        }
+        lua.load("viber.sculpt('fill', 0, 0, 0, 1)").exec().expect("fill");
+        assert!(matches!(
+            globals.write().expect("globals").commands.pop_front(),
+            Some(commands::ScriptCommand::Sculpt { dig: false, .. })
+        ));
+        assert!(lua.load("viber.sculpt('boom', 0, 0, 0, 1)").exec().is_err());
+        assert!(lua.load("viber.sculpt('dig', 0, 0, 0, 0)").exec().is_err());
+        assert!(lua.load("viber.sculpt('dig', 0/0, 0, 0, 1)").exec().is_err());
+    }
+
+    #[test]
+    fn terrain_raycast_lê_o_trait() {
+        let (lua, globals, _store) = vm();
+        let none: bool = lua
+            .load("return viber.terrain_raycast(0, 10, 0, 0, -1, 0) == nil")
+            .eval()
+            .expect("sem superfícies: nil");
+        assert!(none);
+        globals.write().expect("globals").surfaces = Some(std::sync::Arc::new(RaySurfaces));
+        let (y, ny, d): (f32, f32, f32) = lua
+            .load("local h = viber.terrain_raycast(0, 10, 0, 0, -1, 0) return h.y, h.ny, h.distance")
+            .eval()
+            .expect("hit");
+        assert_eq!((y, ny, d), (0.0, 1.0, 10.0));
+        let miss: bool = lua
+            .load("return viber.terrain_raycast(0, 10, 0, 0, -1, 0, 5) == nil")
+            .eval()
+            .expect("max curto");
+        assert!(miss);
     }
 
     #[test]
@@ -4471,7 +4691,7 @@ mod tests {
         assert!(erro);
 
         // Sem posição publicada da própria: nearby vazio (não panica).
-        let (lua2, g2, _s2) = vm();
+        let (lua2, _g2, _s2) = vm();
         lua2.set_app_data(ScriptEntity(Some(Entity::try_from_bits(99u64).expect("ent"))));
         let empty: bool = lua2
             .load("return #viber.nearby(5.0) == 0")
@@ -4482,7 +4702,7 @@ mod tests {
 
     #[test]
     fn load_cacheia_modulos_num_env_proprio() {
-        let (lua, globals, _store) = vm();
+        let (lua, _globals, _store) = vm();
         let dir = std::env::temp_dir().join(format!(
             "vael-luau-load-{}-{}",
             std::process::id(),
@@ -4548,7 +4768,6 @@ mod tests {
         // Sem scripts_dir publicado: erro (a integração publica o caminho).
         let (lua3, _g3, _s3) = vm();
         lua3.set_app_data(game::ScriptsDir(None));
-        let (lua2, _g2, _s2) = vm();
         let erro: bool = lua3
             .load("return not pcall(function() viber.load('lib/fsm.lua') end)")
             .eval()
@@ -4559,7 +4778,7 @@ mod tests {
 
     #[test]
     fn load_modulo_nao_clobbera_globals_do_carregador() {
-        let (lua, globals, _store) = vm();
+        let (lua, _globals, _store) = vm();
         let dir = std::env::temp_dir().join(format!(
             "vael-luau-load-sandbox-{}-{}",
             std::process::id(),

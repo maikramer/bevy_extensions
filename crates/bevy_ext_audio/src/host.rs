@@ -157,12 +157,28 @@ pub struct AudioEar;
 /// senão a primeira `Camera3d` (a do jogo). Quem atenua por distância —
 /// [`crate::sfx::sfx_player_system`], [`crate::music::script_sound_loops`] —
 /// TEM de usar isto.
+///
+/// Sem [`AudioEar`], só conta uma câmara activa em janela: o bake de
+/// impostores da flora cria `Camera3d` offscreen e a primeira da query podia
+/// ser uma delas (os sons atenuavam-se a partir do sítio do bake).
 pub fn ear_position<'w>(
     ear: &'w Query<&GlobalTransform, With<AudioEar>>,
-    cameras: &'w Query<&GlobalTransform, With<Camera3d>>,
+    cameras: &'w Query<ListenerCamera, With<Camera3d>>,
 ) -> Option<&'w GlobalTransform> {
-    ear.iter().next().or_else(|| cameras.iter().next())
+    ear.iter().next().or_else(|| {
+        cameras
+            .iter()
+            .find(|(_, cam, target)| bevy_ext_core::camera::is_window_camera(*cam, *target))
+            .map(|(tf, _, _)| tf)
+    })
 }
+
+/// O que [`ear_position`] lê de cada `Camera3d`.
+pub type ListenerCamera = (
+    &'static GlobalTransform,
+    Option<&'static Camera>,
+    Option<&'static bevy::camera::RenderTarget>,
+);
 
 #[cfg(test)]
 mod tests {
@@ -189,5 +205,26 @@ mod tests {
             AudioPaths::default().sfx_path("combat/swing.ogg"),
             "assets/audio/sfx/combat/swing.ogg"
         );
+    }
+
+    #[test]
+    fn ear_ignores_offscreen_bake_cameras() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        world.spawn((
+            Camera3d::default(),
+            bevy::camera::RenderTarget::Image(Handle::default().into()),
+            GlobalTransform::from_xyz(500.0, 0.0, 0.0),
+        ));
+        world.spawn((Camera3d::default(), GlobalTransform::from_xyz(1.0, 2.0, 3.0)));
+        let ear = world
+            .run_system_once(
+                |ear: Query<&GlobalTransform, With<AudioEar>>,
+                 cameras: Query<ListenerCamera, With<Camera3d>>| {
+                    ear_position(&ear, &cameras).map(|t| t.translation())
+                },
+            )
+            .unwrap();
+        assert_eq!(ear, Some(Vec3::new(1.0, 2.0, 3.0)));
     }
 }

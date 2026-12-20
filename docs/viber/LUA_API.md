@@ -292,6 +292,27 @@ fino pode usar isto para crateras de bombas, poços de mineração ou valas
 de cerco — `viber.terrain.flatten` é o que se quer debaixo de um edifício
 de script.
 
+## Escultura volumétrica (`viber.sculpt`, `viber.terrain_raycast`)
+
+O `viber.terrain.*` só sobe e desce a superfície. A escultura mexe no campo
+3D (`VoxelField`): abre túneis e buracos debaixo de falésias, tapa grutas,
+levanta paredes. Cada chamada é um **traço** (esfera, ou cápsula com `to`)
+que entra na camada viva do campo; a engine re-mesha (mesh + collider) só as
+colunas que a caixa do traço toca, e `ground_below`/`terrain_raycast` vêem-no
+no frame seguinte. No Vael, **persiste no save** por cena
+(`VaelSave::terrain_sculpt`).
+
+| Função | Devolve | Notas |
+|--------|---------|-------|
+| `viber.sculpt('dig' \| 'fill', x, y, z, raio [, opts])` | — | `dig` tira rocha, `fill` põe. `opts.to = {x, y, z}` faz uma cápsula até esse ponto (túnel, ≤ 32 m); `opts.rough = 0..0.45` dá à parede o aspeto de rocha partida (ruído determinístico). Raio em `(0, 16]` m. Erro em `kind` inválido, NaN ou raio ≤ 0 |
+| `viber.terrain_raycast(ox, oy, oz, dx, dy, dz [, max])` | `{x, y, z, nx, ny, nz, distance}` \| nil | primeira superfície ao longo do raio (alturas, grutas, falésias, escultura). `max` por omissão 100 m (teto 1000). Começar dentro de rocha dá `distance = 0` |
+
+Regras: no máximo 32 traços por frame e 512 pendentes. Um traço que um
+traço recente da mesma op já cobre (cavar parado no mesmo sítio) é
+descartado em vez de empilhar; os traços aplicam-se pela ordem (encher
+depois de cavar tapa). A camada viva aceita até 8192 traços no mundo e 384
+mods por balde do índice — acima disso o traço é recusado (warn 1×).
+
 ## Pose, estrada e som em loop
 
 | Função | Notas |

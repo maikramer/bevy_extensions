@@ -450,7 +450,7 @@ fn retag_no_shadow_on_ready(
     if small || lod.is_some_and(|lod| lod.no_shadows) {
         commands.entity(ready.entity).try_insert(NoShadowSubtree);
     }
-    if lod.is_some() && cull.is_some() {
+    if cull.is_some() {
         commands.entity(ready.entity).remove::<CullRangeApplied>();
     }
 }

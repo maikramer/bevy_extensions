@@ -427,7 +427,10 @@ fn damage_numbers_system(
         &mut TextFont,
         &mut Visibility,
     )>,
-    camera: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+    camera: Query<
+        (&Camera, &GlobalTransform, Option<&bevy::camera::RenderTarget>),
+        With<Camera3d>,
+    >,
 ) {
     for event in incoming.read() {
         let font_size = number_font_size(&event.text);
@@ -465,7 +468,13 @@ fn damage_numbers_system(
             color.0.set_alpha(0.0);
         }
     }
-    let Some((camera, camera_transform)) = camera.iter().next() else {
+    // A câmara do jogo em janela: o bake de impostores da flora cria
+    // `Camera3d` fora do ecrã (`RenderTarget::Image`) e o `iter().next()`
+    // podia projectar os números nessa (saltavam ou sumiam durante o bake).
+    let Some((camera, camera_transform, _)) = camera.iter().find(|(camera, _, target)| {
+        camera.is_active
+            && target.is_none_or(|t| matches!(t, bevy::camera::RenderTarget::Window(_)))
+    }) else {
         return;
     };
     for (slot, mut node, _text, mut color, mut font, mut visibility) in &mut slots {

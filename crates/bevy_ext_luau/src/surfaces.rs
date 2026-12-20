@@ -55,6 +55,17 @@ pub trait SurfaceQueries: Send + Sync {
     fn nearest_road(&self, x: f32, z: f32) -> Option<RoadSample>;
     /// Ponto na estrada mais longa a `s` metros de arco (`viber.road_at`).
     fn road_at(&self, s: f32) -> Option<RoadSample>;
+    /// Primeira superfície do terreno ao longo do raio (`viber.terrain_raycast`):
+    /// `(ponto, normal, distância)`. Contra o campo inteiro — alturas, grutas,
+    /// falésias e a escultura viva. Por omissão `None` (integração sem campo).
+    fn raycast(
+        &self,
+        _origin: bevy::math::Vec3,
+        _dir: bevy::math::Vec3,
+        _max_dist: f32,
+    ) -> Option<(bevy::math::Vec3, bevy::math::Vec3, f32)> {
+        None
+    }
 }
 
 /// O trait como app state publicado ([`ScriptHostState::surfaces`]).

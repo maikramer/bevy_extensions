@@ -437,9 +437,24 @@ pub fn sync_ui_input_focus(
 pub fn blur_ui_inputs_on_enter(
     mut keys: bevy::ecs::message::MessageReader<KeyboardInput>,
     mut input_focus: ResMut<InputFocus>,
+    mut blur_key: ResMut<UiBlurKey>,
     inputs: Query<(Entity, &UiInput)>,
     editables: Query<&TextInput>,
 ) {
+    // A tecla regista-se mesmo quando o foco já saiu: o `TextInput` do Bevy
+    // trata o Escape sozinho e pode ter limpo o foco antes deste sistema.
+    let pressed: Vec<&'static str> = keys
+        .read()
+        .filter(|key| key.state == bevy::input::ButtonState::Pressed)
+        .filter_map(|key| match key.logical_key {
+            Key::Enter => Some("enter"),
+            Key::Escape => Some("escape"),
+            _ => None,
+        })
+        .collect();
+    if let Some(last) = pressed.last() {
+        blur_key.0 = Some(last);
+    }
     let Some(focused) = input_focus.get() else {
         return;
     };
@@ -449,15 +464,15 @@ pub fn blur_ui_inputs_on_enter(
     if !is_input {
         return;
     }
-    for key in keys.read() {
-        if key.state == bevy::input::ButtonState::Pressed
-            && matches!(key.logical_key, Key::Enter | Key::Escape)
-        {
-            input_focus.clear();
-            return;
-        }
+    if !pressed.is_empty() {
+        input_focus.clear();
     }
 }
+
+/// A tecla (Enter/Esc) que tirou o teclado a um input neste frame — o
+/// `collect_ui_widget_events` junta-a ao blur e limpa-a.
+#[derive(Resource, Default, Debug)]
+pub struct UiBlurKey(pub Option<&'static str>);
 
 /// Aplica a classe `focused` à raiz do input focado.
 ///
@@ -971,5 +986,47 @@ mod tests {
         app.world_mut().resource_mut::<UiFocusedInput>().0 = None;
         app.update();
         assert_eq!(app.world().resource::<InputFocus>().get(), None);
+    }
+
+    /// Esc e Enter tiram o teclado ao campo, mas a tecla fica registada para
+    /// o blur: o script distingue "desistir" (Esc) de "enviar" (Enter).
+    #[test]
+    fn test_blur_records_which_key_took_the_focus() {
+        use bevy::input::ButtonState;
+        use bevy::input::keyboard::KeyCode;
+
+        for (key, code, name) in [
+            (Key::Escape, KeyCode::Escape, "escape"),
+            (Key::Enter, KeyCode::Enter, "enter"),
+        ] {
+            let mut app = App::new();
+            app.init_resource::<InputFocus>()
+                .init_resource::<UiBlurKey>()
+                .add_message::<KeyboardInput>()
+                .add_systems(Update, blur_ui_inputs_on_enter);
+            let child = app.world_mut().spawn_empty().id();
+            app.world_mut().spawn(UiInput {
+                text: String::new(),
+                child,
+                placeholder: None,
+                placeholder_child: None,
+                max_len: None,
+            });
+            app.world_mut()
+                .resource_mut::<InputFocus>()
+                .set(child, FocusCause::Pressed);
+            let window = app.world_mut().spawn_empty().id();
+            app.world_mut().write_message(KeyboardInput {
+                key_code: code,
+                logical_key: key,
+                state: ButtonState::Pressed,
+                text: None,
+                repeat: false,
+                window,
+            });
+            app.update();
+            assert_eq!(app.world().resource::<InputFocus>().get(), None, "{name}: blur");
+            assert_eq!(app.world().resource::<UiBlurKey>().0, Some(name));
+        }
     }
 }

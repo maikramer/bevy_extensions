@@ -23,7 +23,11 @@ physics = ["dep:avian3d"]
 bevy = { workspace = true, features = ["bevy_render", "bevy_pbr"] }
 # Contrato de primitivas (Shape/MaterialSpec/PrimitivePart), sem render.
 bevy_ext_scene.workspace = true
-# Pin exato: o crate publica várias versões por semana (0.3.x).
-bevy_gradmesh = "=0.3.12"
+# Pin exato: o crate publica várias versões por semana (0.3.x). A 0.3.15
+# endireita a orientação das faces e as normais das primitivas 3D fechadas
+# (esfera, cápsula, tampas do cilindro, cone, pirâmide, toro), que saíam
+# viradas para dentro. O `vael_jackdaw` repete o pin para o viewport do editor
+# mostrar a mesma geometria que o jogo.
+bevy_gradmesh = "=0.3.15"
 # Colliders exactos (feature `physics`). A mesma versão do jogo.
 avian3d = { version = "0.8", default-features = false, features = ["3d"], optional = true }

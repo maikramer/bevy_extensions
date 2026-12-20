@@ -452,13 +452,41 @@ const OBSTACLE_CELL: f32 = 32.0;
 /// Cada personagem que andava percorria TODOS os colliders do mundo (milhares)
 /// e subia a hierarquia de cada um antes do teste de distância: ~2,8 ms por
 /// frame com a vila cheia (2026-12-05). A grelha dá os candidatos da caixa de
-/// `16 m + alcance` à roda do passo; os testes por collider são os mesmos.
+/// alcance em torno das duas sondas do passo.
 #[derive(Default)]
 pub struct ObstacleGrid {
     cells: bevy::platform::collections::HashMap<(i32, i32), Vec<Entity>>,
+    /// Caixa XZ + faixa Y de cada obstáculo no mundo (a do colisor, não o
+    /// centro): um muro de 40 m com o centro a 20 m do NPC tem a face a
+    /// centímetros dele.
+    bounds: bevy::platform::collections::HashMap<Entity, ObstacleBounds>,
+    /// Colisores maiores do que [`HUGE_SPAN_CELLS`] células: entram em todas
+    /// as perguntas em vez de encherem centenas de células.
+    huge: Vec<Entity>,
     built: bool,
     scratch: Vec<Entity>,
 }
+
+/// Mundo: `min`/`max` em XZ, `y` = (fundo, topo).
+#[derive(Clone, Copy, Debug)]
+struct ObstacleBounds {
+    min: Vec2,
+    max: Vec2,
+    y: (f32, f32),
+}
+
+impl ObstacleBounds {
+    /// O obstáculo está a ≤ `half` de `at` em X e Z e a ≤ `half_y` em Y?
+    fn near(&self, at: Vec2, y: f32, half: f32, half_y: f32) -> bool {
+        let dx = (self.min.x - at.x).max(at.x - self.max.x).max(0.0);
+        let dz = (self.min.y - at.y).max(at.y - self.max.y).max(0.0);
+        let dy = (self.y.0 - y).max(y - self.y.1).max(0.0);
+        dx <= half && dz <= half && dy <= half_y
+    }
+}
+
+/// Acima disto (células por eixo) um colisor vai para a lista `huge`.
+const HUGE_SPAN_CELLS: i32 = 8;
 
 impl ObstacleGrid {
     fn key(x: f32, z: f32) -> (i32, i32) {
@@ -473,6 +501,8 @@ impl ObstacleGrid {
             for cell in self.cells.values_mut() {
                 cell.clear();
             }
+            self.bounds.clear();
+            self.huge.clear();
             self.built = false;
         }
     }
@@ -483,9 +513,10 @@ impl ObstacleGrid {
         obstacles: &Query<
             (
                 Entity,
-                &GlobalTransform,
-                &avian3d::prelude::Collider,
+                Ref<GlobalTransform>,
+                Ref<avian3d::prelude::Collider>,
                 Option<&avian3d::prelude::RigidBody>,
+                Option<Ref<avian3d::prelude::ColliderAabb>>,
             ),
             F,
         >,
@@ -494,7 +525,7 @@ impl ObstacleGrid {
             return;
         }
         self.built = true;
-        for (entity, global, _, rb) in obstacles {
+        for (entity, global, collider, rb, cached) in obstacles {
             if matches!(
                 rb,
                 Some(avian3d::prelude::RigidBody::Dynamic | avian3d::prelude::RigidBody::Kinematic)
@@ -505,12 +536,59 @@ impl ObstacleGrid {
             if !at.is_finite() {
                 continue;
             }
-            self.cells.entry(Self::key(at.x, at.z)).or_default().push(entity);
+            // Pela caixa do colisor: indexar só o centro perdia as paredes
+            // compridas cujo centro ficava fora da vizinhança do NPC. A do
+            // avian (já mantida pela física) quando válida; senão calcula-se
+            // (a default é `INVALID`, ±inf, até o primeiro passo de física).
+            let (lo, hi) = match cached {
+                // Uma edição da pose ou da forma entre passos de física
+                // deixa a caixa antiga temporariamente fora do sítio.
+                Some(aabb)
+                    if aabb.min.is_finite()
+                        && aabb.max.is_finite()
+                        && aabb.min.cmple(aabb.max).all()
+                        && !global.is_changed_after(aabb.last_changed())
+                        && !collider.is_changed_after(aabb.last_changed()) =>
+                {
+                    (aabb.min, aabb.max)
+                }
+                _ => {
+                    let rotation = global.rotation();
+                    let aabb =
+                        avian3d::prelude::SimpleCollider::aabb(&*collider, at, rotation, 0.0);
+                    (aabb.min, aabb.max)
+                }
+            };
+            let bounds = if lo.is_finite() && hi.is_finite() && lo.cmple(hi).all() {
+                ObstacleBounds {
+                    min: lo.xz(),
+                    max: hi.xz(),
+                    y: (lo.y, hi.y),
+                }
+            } else {
+                ObstacleBounds {
+                    min: at.xz(),
+                    max: at.xz(),
+                    y: (at.y, at.y),
+                }
+            };
+            self.bounds.insert(entity, bounds);
+            let (x0, z0) = Self::key(bounds.min.x, bounds.min.y);
+            let (x1, z1) = Self::key(bounds.max.x, bounds.max.y);
+            if x1 - x0 > HUGE_SPAN_CELLS || z1 - z0 > HUGE_SPAN_CELLS {
+                self.huge.push(entity);
+                continue;
+            }
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    self.cells.entry((x, z)).or_default().push(entity);
+                }
+            }
         }
     }
 
-    /// Candidatos cujo centro pode estar a `half` (m) de `at` em X e Z.
-    fn near(&mut self, at: Vec2, half: f32) -> &[Entity] {
+    /// Candidatos cuja caixa pode estar a `half` (m) de `at` em X e Z.
+    fn near(&mut self, at: Vec2, half: f32) {
         self.scratch.clear();
         let (x0, z0) = Self::key(at.x - half, at.y - half);
         let (x1, z1) = Self::key(at.x + half, at.y + half);
@@ -521,7 +599,10 @@ impl ObstacleGrid {
                 }
             }
         }
-        &self.scratch
+        self.scratch.extend_from_slice(&self.huge);
+        // Um colisor que cobre várias células aparece uma vez por célula.
+        self.scratch.sort_unstable();
+        self.scratch.dedup();
     }
 }
 
@@ -561,9 +642,10 @@ pub fn apply_ai_locomotion(
     obstacles: Query<
         (
             Entity,
-            &GlobalTransform,
-            &avian3d::prelude::Collider,
+            Ref<GlobalTransform>,
+            Ref<avian3d::prelude::Collider>,
             Option<&avian3d::prelude::RigidBody>,
+            Option<Ref<avian3d::prelude::ColliderAabb>>,
         ),
         (
             Without<bevy_ext_core::VoxelCollider>,
@@ -632,10 +714,25 @@ pub fn apply_ai_locomotion(
             let mut touching: [Option<Touch>; AI_TOUCHING_MAX] = [const { None }; AI_TOUCHING_MAX];
             let mut count = 0;
             grid.build_once(&obstacles);
-            for &obs_entity in grid.near(end, 16.0 + reach) {
-                let Ok((obs_entity, obs_global, collider, rb)) = obstacles.get(obs_entity) else {
+            // Uma face aceite por probe_surface está a < reach de from ou
+            // end e dentro da faixa da cintura. Abranger ambas as sondas,
+            // com folga para o arredondamento de coordenadas de mundo.
+            let center = from + step * 0.5;
+            let half = reach + step.abs().max_element() * 0.5 + 0.002;
+            grid.near(center, half);
+            for &obs_entity in &grid.scratch {
+                if !grid
+                    .bounds
+                    .get(&obs_entity)
+                    .is_some_and(|bounds| bounds.near(center, waist, half, body.band + 0.002))
+                {
+                    continue;
+                }
+                let Ok((obs_entity, obs_global, collider, rb, _)) = obstacles.get(obs_entity)
+                else {
                     continue;
                 };
+                let collider = collider.into_inner();
                 // Corpos dinâmicos/cinemáticos (ex.: membros `PuppetBody` ou
                 // props empurráveis) não são paredes estáticas — empurrar um
                 // NPC 0,7 m/frame a partir deles gera colisões violentas.
@@ -656,12 +753,6 @@ pub fn apply_ai_locomotion(
                     continue;
                 }
                 let obs = obs_global.compute_transform();
-                if (obs.translation.x - end.x).abs() > 16.0 + reach
-                    || (obs.translation.z - end.y).abs() > 16.0 + reach
-                    || (obs.translation.y - world.y).abs() > 16.0
-                {
-                    continue;
-                }
                 let at = |pos: Vec2| Vec3::new(pos.x, waist, pos.y);
                 // Uma sonda chega ao fim do passo a tocar no que, no início, está
                 // a menos de um passo do alcance: o resto fica por uma só sondagem.
@@ -865,7 +956,13 @@ pub struct SimpleAiPlugin;
 
 impl Plugin for SimpleAiPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, timed(Group::Ai, enemy_ai));
+        // O dreno do serviço está ordenado `.after(sense_ai)`, mas o sistema
+        // registado é o `enemy_ai` (outra função): sem esta aresta o dreno
+        // podia correr antes e a FSM nativa ficava surda nesse frame.
+        app.add_systems(
+            Update,
+            timed(Group::Ai, enemy_ai).before(crate::senses::drain_sense_bus),
+        );
     }
 }
 
@@ -1331,6 +1428,83 @@ mod tests {
         assert!(world.get::<WanderState>(entity).is_none());
     }
 
+    /// Mais inimigos com o herói no cone do que raios por frame: quem fica
+    /// sem raio mantém a visão anterior. Antes passava a "não vi" e a
+    /// perseguição piscava Chase → Search → Chase.
+    #[test]
+    fn test_chase_holds_when_the_ray_budget_runs_out() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins.build().disable::<bevy::time::TimePlugin>())
+            .add_plugins(bevy::transform::TransformPlugin)
+            .add_plugins(AiPlugin);
+        app.init_resource::<Time>();
+        app.insert_resource(Ground::new(FlatDisc { radius: 64.0 }));
+        app.world_mut()
+            .spawn((Player::default(), Transform::from_xyz(0.0, 0.0, 0.0)));
+        let count = crate::senses::SENSE_RAYS_PER_FRAME * 2;
+        for k in 0..count {
+            let x = k as f32 * 0.6 - count as f32 * 0.3;
+            app.world_mut().spawn((
+                EnemyCreature::default(),
+                Transform::from_xyz(x, 0.0, -12.0),
+            ));
+        }
+        let step = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+        };
+        // Todos acabam a perseguir (alerta de 0,4 s, cursor a rodar).
+        for _ in 0..60 {
+            step(&mut app);
+        }
+        for frame in 0..30 {
+            step(&mut app);
+            let world = app.world_mut();
+            let mut q = world.query::<&EnemyCreature>();
+            let states: Vec<EnemyState> = q.iter(world).map(|e| e.state).collect();
+            assert!(
+                states.iter().all(|s| *s == EnemyState::Chase),
+                "frame {frame}: {states:?}"
+            );
+        }
+    }
+
+    /// Um ruído publicado antes do frame chega à FSM nativa: o dreno do
+    /// `SenseBus` corre depois do `enemy_ai`, não numa ordem qualquer.
+    #[test]
+    fn test_native_fsm_hears_a_noise_before_the_bus_is_drained() {
+        for _ in 0..8 {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins.build().disable::<bevy::time::TimePlugin>())
+                .add_plugins(bevy::transform::TransformPlugin)
+                .add_plugins(AiPlugin);
+            app.init_resource::<Time>();
+            app.insert_resource(Ground::new(FlatDisc { radius: 64.0 }));
+            let enemy = app
+                .world_mut()
+                .spawn((EnemyCreature::default(), Transform::from_xyz(0.0, 0.0, 0.0)))
+                .id();
+            // 1.º frame: nasce a SenseMemory.
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            app.world_mut()
+                .write_message(crate::senses::HeardNoise {
+                    pos: Vec3::new(4.0, 0.0, 0.0),
+                    loudness: crate::senses::HEAR_SHOT,
+                });
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_millis(16));
+            app.update();
+            let state = app.world().get::<EnemyCreature>(enemy).unwrap().state;
+            assert_eq!(state, EnemyState::Alert, "o ruído a 4 m não foi ouvido");
+        }
+    }
+
     /// Same world, no player: the creature stays a wanderer, moves at the
     /// wander pace and never strays past its patrol radius.
     #[test]
@@ -1680,6 +1854,57 @@ mod tests {
             last.z < -0.3 && step < 1e-3,
             "fica bloqueado à frente da parede: {last:?}, passo {step:.4}"
         );
+    }
+
+    /// Uma muralha de 60 m com o centro a 25 m do NPC: a face está à frente
+    /// dele. Pelo centro (o índice antigo) a muralha ficava fora da vizinhança
+    /// de 16 m e o NPC atravessava-a.
+    #[test]
+    fn test_locomotion_is_blocked_by_a_long_wall_whose_centre_is_far() {
+        let mut app = locomotion_app();
+        let face = -0.025_f32;
+        obstacle(
+            &mut app,
+            Vec3::new(25.0, 1.0, 0.0),
+            box_trimesh(Vec3::new(30.0, 1.0, 0.025)),
+        );
+        let npc = walker(&mut app, Vec3::new(0.0, 0.0, -2.0), None);
+        let steps = walk(&mut app, npc, Vec2::new(0.0, 4.0), 25, 60);
+        for (k, (pos, _)) in steps.iter().enumerate() {
+            assert!(
+                pos.z <= face - AI_BODY_RADIUS + 0.03,
+                "frame {k}: atravessou a muralha comprida: {pos:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn moved_wall_blocks_before_physics_refreshes_its_aabb() {
+        let mut app = locomotion_app();
+        let old = Vec3::new(8.0, 1.0, 0.0);
+        let wall = app
+            .world_mut()
+            .spawn((
+                Transform::from_translation(old),
+                GlobalTransform::from_translation(old),
+                box_trimesh(Vec3::new(2.0, 1.0, 0.025)),
+                avian3d::prelude::ColliderAabb {
+                    min: old - Vec3::splat(2.0),
+                    max: old + Vec3::splat(2.0),
+                },
+            ))
+            .id();
+        tick(&mut app, 25);
+        app.world_mut()
+            .get_mut::<Transform>(wall)
+            .unwrap()
+            .translation
+            .x = 0.0;
+        tick(&mut app, 25);
+        let npc = walker(&mut app, Vec3::new(0.0, 0.0, -2.0), None);
+        for (pos, _) in walk(&mut app, npc, Vec2::new(0.0, 4.0), 25, 60) {
+            assert!(pos.z <= -AI_BODY_RADIUS + 0.03, "atravessou: {pos:?}");
+        }
     }
 
     /// Quem nasce dentro de uma parede de trimesh sai pela face mais próxima,

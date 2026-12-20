@@ -100,6 +100,16 @@ impl GameStore {
         self.map.get(key)
     }
 
+    /// Chaves que começam por `prefix` (por ordem): o que um Rust precisa
+    /// para apagar uma subárvore inteira, incluindo campos que um script
+    /// acrescentou a uma linha que o Rust publicou.
+    pub fn keys_with_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.map
+            .range::<str, _>((std::ops::Bound::Included(prefix), std::ops::Bound::Unbounded))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, _)| key.as_str())
+    }
+
     /// `true` quando o store não tem nenhuma chave.
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()

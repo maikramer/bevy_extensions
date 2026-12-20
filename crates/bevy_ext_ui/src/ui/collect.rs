@@ -201,7 +201,10 @@ pub fn collect_ui_data(
             data.clock = text;
         }
         let fraction = minute.rem_euclid(1440.0) / 1440.0;
-        if data.day_fraction != fraction {
+        // Quantizado ao minuto de jogo (como `clock_text`): escrever o `f32`
+        // contínuo todos os frames marcava `ResMut<UiData>` como `Changed` em
+        // 100% dos frames e furava todos os gates de publicação/bindings.
+        if (data.day_fraction - fraction).abs() >= 1.0 / 1440.0 {
             data.day_fraction = fraction;
         }
     }

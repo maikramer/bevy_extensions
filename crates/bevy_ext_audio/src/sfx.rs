@@ -84,7 +84,7 @@ pub fn sfx_player_system(
     mut spatial: crate::audio_space::SpatialPlayback,
     handles: Option<Res<SfxHandles>>,
     ear: Query<&GlobalTransform, With<AudioEar>>,
-    listeners: Query<&GlobalTransform, With<Camera3d>>,
+    listeners: Query<crate::host::ListenerCamera, With<Camera3d>>,
     mixer: Option<Res<AudioMixerSettings>>,
     sfx: Option<Res<AudioChannel<SfxBus>>>,
     mut rng: Local<u32>,

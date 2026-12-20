@@ -790,7 +790,7 @@ pub fn script_sound_loops(
     ambience_channel: Option<Res<AudioChannel<AmbienceBus>>>,
     mut instances: ResMut<Assets<AudioInstance>>,
     ear: Query<&GlobalTransform, With<crate::host::AudioEar>>,
-    listeners: Query<&GlobalTransform, With<Camera3d>>,
+    listeners: Query<crate::host::ListenerCamera, With<Camera3d>>,
 ) {
     let (Some(channel), Some(paths)) = (channel, paths) else {
         return;

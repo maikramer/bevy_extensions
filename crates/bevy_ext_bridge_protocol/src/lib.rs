@@ -51,6 +51,28 @@ pub const METHOD_CLICK: &str = "vael-tools/input.click";
 pub const METHOD_MOVE: &str = "vael-tools/input.move";
 pub const METHOD_RAYCAST: &str = "vael-tools/raycast";
 
+/// Namespace da engine do jogo (`vael.*`, o `vael_engine`). Serve também os
+/// `viber.*` abaixo, mas é este o nome primário desde a purga do Viber.
+pub const ENGINE_PING: &str = "vael.ping";
+pub const ENGINE_TREE: &str = "vael.tree";
+pub const ENGINE_LOGS: &str = "vael.logs";
+pub const ENGINE_LUA: &str = "vael.lua";
+pub const ENGINE_SCREENSHOT: &str = "vael.screenshot";
+pub const ENGINE_SCREENSHOT_STATUS: &str = "vael.screenshot_status";
+pub const ENGINE_BURST: &str = "vael.burst";
+pub const ENGINE_BURST_STATUS: &str = "vael.burst_status";
+pub const ENGINE_PROFILER: &str = "vael.profiler";
+pub const ENGINE_PROFILER_TAB: &str = "vael.profiler.tab";
+pub const ENGINE_PROFILER_TRACE_START: &str = "vael.profiler.trace_start";
+pub const ENGINE_PROFILER_TRACE_STOP: &str = "vael.profiler.trace_stop";
+pub const ENGINE_PROFILER_TRACE_STATUS: &str = "vael.profiler.trace_status";
+pub const ENGINE_PROFILER_TRACE_EXPORT: &str = "vael.profiler.trace_export";
+pub const ENGINE_PROFILER_MARK: &str = "vael.profiler.mark";
+pub const ENGINE_KEY: &str = "vael.input.key";
+pub const ENGINE_TEXT: &str = "vael.input.text";
+pub const ENGINE_CLICK: &str = "vael.input.click";
+pub const ENGINE_MOVE: &str = "vael.input.move";
+
 /// Namespace legacy (engine `viber`), usado como fallback durante a transição.
 pub const LEGACY_PING: &str = "viber.ping";
 pub const LEGACY_TREE: &str = "viber.tree";

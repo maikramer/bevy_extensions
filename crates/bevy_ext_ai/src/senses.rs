@@ -159,7 +159,22 @@ pub fn sense_step(
     }
 }
 
-fn los_hit(world: &mut World, origin: Vec3, target: Vec3) -> Option<f32> {
+/// A criatura e a sua subárvore (cápsula de corpo, colisores filhos): o raio
+/// de visão nasce a 1,4 m DENTRO do corpo dela e, com `solid`, o próprio
+/// colisor devolvia distância 0 — cega para sempre.
+fn self_colliders(world: &World, root: Entity) -> Vec<Entity> {
+    let mut out = vec![root];
+    let mut k = 0;
+    while k < out.len() && out.len() < 64 {
+        if let Some(children) = world.get::<Children>(out[k]) {
+            out.extend(children.iter());
+        }
+        k += 1;
+    }
+    out
+}
+
+fn los_hit(world: &mut World, origin: Vec3, target: Vec3, exclude: Vec<Entity>) -> Option<f32> {
     let dir = target - origin;
     let dist = dir.length();
     if dist < 1e-3 {
@@ -175,7 +190,7 @@ fn los_hit(world: &mut World, origin: Vec3, target: Vec3) -> Option<f32> {
             max_distance: dist,
             solid: true,
             include_sensors: false,
-            exclude: Vec::new(),
+            exclude,
         },
     )
     .map(|hit| hit.distance)
@@ -323,6 +338,17 @@ pub fn sense_ai(world: &mut World) {
             .map(|player| (player.distance(xf), *player))
             .collect();
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Sem orçamento para nenhum raio deste inimigo, a visão do frame
+        // anterior mantém-se: sem isto, com mais de `SENSE_RAYS_PER_FRAME`
+        // inimigos com o herói no cone, quem ficava sem raio passava a "não
+        // vi" e a perseguição piscava Chase → Search → Chase a cada frame.
+        if rays >= SENSE_RAYS_PER_FRAME
+            && let Some(&(_, nearest)) = candidates.first()
+            && world.get::<SenseMemory>(entity).is_some_and(|m| m.saw)
+        {
+            saw = true;
+            seen_pos = Some(nearest);
+        }
         for (_, target) in candidates {
             if rays >= SENSE_RAYS_PER_FRAME {
                 break;
@@ -331,7 +357,7 @@ pub fn sense_ai(world: &mut World) {
             let origin = xf + Vec3::Y * 1.4;
             let aim = target + Vec3::Y * 1.0;
             let dist = origin.distance(aim);
-            let blocked = los_hit(world, origin, aim).is_some_and(|toi| toi + LOS_SLACK < dist);
+            let blocked = los_hit(world, origin, aim, self_colliders(world, entity)).is_some_and(|toi| toi + LOS_SLACK < dist);
             if !blocked {
                 saw = true;
                 seen_pos = Some(target);

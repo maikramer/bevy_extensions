@@ -83,6 +83,11 @@ pub fn install(lua: &Lua, api: &Table) -> mlua::Result<()> {
                     "viber.after/every: segundos têm de ser finitos e >= 0",
                 ));
             }
+            // `every(0, f)`: o re-agendamento do tick (`next += period` até
+            // passar `elapsed`) nunca terminava e o jogo congelava.
+            if periodic && secs <= 0.0 {
+                return Err(mlua::Error::runtime("viber.every: o período tem de ser > 0"));
+            }
             let path = lua
                 .app_data_ref::<crate::events::ScriptPath>()
                 .map(|p| p.0.clone())
@@ -267,9 +272,12 @@ fn tick_vm(lua: &Lua, elapsed: f64) {
         let result = func.call::<()>(()).map(|()| {
             if let Some(period) = entry.raw_get::<f64>("period").ok() {
                 let at: f64 = entry.raw_get("at").unwrap_or(elapsed);
+                // Defesa: um período não positivo (entrada antiga) não pode
+                // prender o tick num ciclo sem fim.
+                let period = period.max(1e-3);
                 let mut next = at + period;
-                while next <= elapsed {
-                    next += period;
+                if next <= elapsed {
+                    next += ((elapsed - next) / period).floor() * period + period;
                 }
                 let _ = entry.raw_set("at", next);
                 if cancelled.raw_get::<bool>(id).unwrap_or(false) {
@@ -284,4 +292,23 @@ fn tick_vm(lua: &Lua, elapsed: f64) {
         }
     }
     recompute_next_due(lua, &timers);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_zero_is_refused() {
+        let lua = Lua::new();
+        let api = lua.create_table().unwrap();
+        install(&lua, &api).unwrap();
+        lua.set_app_data(crate::events::ScriptPath("t.lua".into()));
+        lua.set_app_data(crate::ScriptEntity(Some(bevy::prelude::Entity::PLACEHOLDER)));
+        lua.globals().set("api", api).unwrap();
+        let every_zero = lua.load("return api.every(0, function() end)").exec();
+        assert!(every_zero.is_err(), "every(0) congelava o tick");
+        lua.load("return api.after(0, function() end)").exec().unwrap();
+        lua.load("return api.every(0.5, function() end)").exec().unwrap();
+    }
 }

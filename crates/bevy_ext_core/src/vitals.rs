@@ -88,7 +88,9 @@ pub fn apply_damage(health: &mut Health, amount: f32) {
     if !amount.is_finite() {
         return;
     }
-    health.current = (health.current - amount).clamp(0.0, health.max);
+    // `max(0.0)`: um `Health` autorado no `.bsn` com `max` negativo ou NaN
+    // fazia o `clamp` entrar em pânico (exige `min <= max`).
+    health.current = (health.current - amount).clamp(0.0, health.max.max(0.0));
 }
 
 /// Regista as redes de segurança de vitais ([`ensure_player_vitals`]).
@@ -171,6 +173,16 @@ mod tests {
         assert!(approx(hp.current, 100.0));
         apply_damage(&mut hp, -50.0);
         assert!(approx(hp.current, 100.0));
+    }
+
+    #[test]
+    fn test_apply_damage_survives_a_broken_max() {
+        let mut hp = Health { current: 10.0, max: f32::NAN };
+        apply_damage(&mut hp, 5.0);
+        assert!(approx(hp.current, 0.0));
+        let mut hp = Health { current: 10.0, max: -3.0 };
+        apply_damage(&mut hp, 1.0);
+        assert!(approx(hp.current, 0.0));
     }
 
     #[test]

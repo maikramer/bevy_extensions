@@ -8,6 +8,7 @@
 //! (Lua/scene/events) entram depois como adapters, sem arrastar a engine.
 
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 
 use bevy::input::ButtonInput;
 use bevy::input::ButtonState;
@@ -16,13 +17,13 @@ use bevy::input::mouse::{MouseButton, MouseButtonInput};
 use bevy::prelude::*;
 use bevy::remote::http::RemoteHttpPlugin;
 use bevy::remote::{BrpError, BrpResult, RemoteMethodSystemId, RemoteMethods, RemotePlugin};
-use bevy::time::Virtual;
+use bevy::time::{Real, Virtual};
 use bevy::window::{CursorMoved, PrimaryWindow};
 use bevy_ext_bridge_protocol::{
     METHOD_CLICK, METHOD_FRAME_STATS, METHOD_HITCHES, METHOD_KEY, METHOD_MEMORY, METHOD_MOVE,
     METHOD_PAUSE, METHOD_PERF, METHOD_PING, METHOD_PLAY, METHOD_STEP, METHOD_TEXT, METHOD_TREE,
 };
-use serde::{Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 /// Sistemas de input sintético. Ordenado ANTES do `gather_actions` do jogo
@@ -77,6 +78,10 @@ pub fn merge_readiness(pong: &mut Value, readiness: Option<&BridgeReadiness>) {
 
 #[derive(Resource, Debug, Clone)]
 pub struct FrameStats {
+    // Sequência por recurso. Uma reinicialização não pode parecer continuação
+    // de uma gravação iniciada por outro processo na mesma porta.
+    stream_id: u64,
+    frame_seq: u64,
     ring: VecDeque<f32>,
     hitches: VecDeque<Hitch>,
     hitch_ms: f32,
@@ -96,6 +101,8 @@ impl Default for FrameStats {
             .filter(|ms| ms.is_finite() && *ms > 0.0)
             .unwrap_or(DEFAULT_HITCH_MS);
         Self {
+            stream_id: RandomState::new().hash_one(std::process::id()),
+            frame_seq: 0,
             ring: VecDeque::with_capacity(FRAME_WINDOW),
             hitches: VecDeque::with_capacity(HITCH_WINDOW),
             hitch_ms,
@@ -107,7 +114,11 @@ impl FrameStats {
     /// Alimenta a janela. Público para testes headless e para o adapter de
     /// sistemas que queira medir um frame artificial.
     pub fn push(&mut self, frame_secs: f32, at_secs: f64) {
-        let frame_ms = (frame_secs * 1000.0).max(0.0);
+        let frame_ms = frame_secs * 1000.0;
+        if !frame_ms.is_finite() || frame_ms <= 0.0 {
+            return;
+        }
+        self.frame_seq += 1;
         if self.ring.len() == FRAME_WINDOW {
             self.ring.pop_front();
         }
@@ -126,33 +137,29 @@ impl FrameStats {
     pub fn snapshot(&self) -> Value {
         let mut frames: Vec<f32> = self.ring.iter().copied().collect();
         let len = frames.len();
-        if frames.is_empty() {
-            return json!({
-                "frames": 0,
-                "avg_ms": 0.0,
-                "min_ms": 0.0,
-                "max_ms": 0.0,
-                "p95_ms": 0.0,
-                "p99_ms": 0.0,
-                "fps": 0.0,
-                "hitches": self.hitches.iter().cloned().collect::<Vec<_>>(),
-                "history": [],
-            });
-        }
         frames.sort_by(f32::total_cmp);
-        let avg = frames.iter().sum::<f32>() / len as f32;
-        let p95 = percentile(&frames, 0.95);
-        let p99 = percentile(&frames, 0.99);
+        let avg = frames.iter().sum::<f32>() / len.max(1) as f32;
+        let quantile = |q| {
+            if len == 0 {
+                0.0
+            } else {
+                percentile(&frames, q)
+            }
+        };
         json!({
+            "stream_id": format!("{:016x}", self.stream_id),
+            "frame_seq": self.frame_seq,
+            "clock": "real",
+            "hitch_ms": self.hitch_ms,
             "frames": len,
             "avg_ms": avg,
-            "min_ms": frames[0],
-            "max_ms": frames[len - 1],
-            "p95_ms": p95,
-            "p99_ms": p99,
+            "min_ms": frames.first().copied().unwrap_or_default(),
+            "max_ms": frames.last().copied().unwrap_or_default(),
+            "p95_ms": quantile(0.95),
+            "p99_ms": quantile(0.99),
             "fps": if avg > 0.0 { 1000.0 / avg } else { 0.0 },
-            "hitches": self.hitches.iter().cloned().collect::<Vec<_>>(),
-            "history": self.ring.iter().copied().collect::<Vec<_>>(),
+            "hitches": self.hitches,
+            "history": self.ring,
         })
     }
 
@@ -205,7 +212,9 @@ impl Plugin for BridgeToolsPlugin {
     }
 }
 
-fn record_frame(time: Res<Time>, mut stats: ResMut<FrameStats>) {
+// O tempo virtual é escalado, pausável e limitado a max_delta. Esses
+// ajustes da simulação esconderiam justamente os frames mais demorados.
+fn record_frame(time: Res<Time<Real>>, mut stats: ResMut<FrameStats>) {
     let _probe = bevy_ext_core::perf_probe::Probe::new("bridge.record_frame");
     stats.push(time.delta_secs(), time.elapsed_secs_f64());
 }
@@ -252,10 +261,7 @@ fn brp_err(message: impl Into<String>) -> BrpError {
     }
 }
 
-fn ping(
-    _params: In<Option<Value>>,
-    readiness: Option<Res<BridgeReadiness>>,
-) -> BrpResult {
+fn ping(_params: In<Option<Value>>, readiness: Option<Res<BridgeReadiness>>) -> BrpResult {
     let mut pong = json!({
         "pong": true,
         "version": env!("CARGO_PKG_VERSION"),
@@ -695,10 +701,7 @@ fn keycode_for_char(char: char) -> (KeyCode, bool) {
         '/' => (KeyCode::Slash, false),
         ';' => (KeyCode::Semicolon, false),
         '\'' => (KeyCode::Quote, false),
-        _ => (
-            KeyCode::Unidentified(NativeKeyCode::Unidentified),
-            false,
-        ),
+        _ => (KeyCode::Unidentified(NativeKeyCode::Unidentified), false),
     }
 }
 
@@ -782,7 +785,10 @@ fn flush_pending_mouse(
         if let Some(previous) = pending.release.take()
             && input.pressed(previous)
         {
-            let entity = windows.single().map(|(e, _)| e).unwrap_or(Entity::PLACEHOLDER);
+            let entity = windows
+                .single()
+                .map(|(e, _)| e)
+                .unwrap_or(Entity::PLACEHOLDER);
             let released = MouseButtonInput {
                 button: previous,
                 state: ButtonState::Released,
@@ -834,7 +840,10 @@ fn flush_pending_mouse(
     if let Some(button) = pending.release.take()
         && input.pressed(button)
     {
-        let entity = windows.single().map(|(e, _)| e).unwrap_or(Entity::PLACEHOLDER);
+        let entity = windows
+            .single()
+            .map(|(e, _)| e)
+            .unwrap_or(Entity::PLACEHOLDER);
         let released = MouseButtonInput {
             button,
             state: ButtonState::Released,
@@ -948,6 +957,27 @@ mod tests {
     }
 
     #[test]
+    fn sequence_survives_rollover_and_skips_empty_ticks() {
+        let mut stats = FrameStats::default();
+        let initial = stats.snapshot();
+        stats.push(0.0, 0.0);
+        stats.push(f32::NAN, 0.0);
+        for i in 1..=FRAME_WINDOW + 2 {
+            stats.push(i as f32 / 1000.0, i as f64);
+        }
+        let end = stats.snapshot();
+        assert_eq!(initial["frame_seq"], 0);
+        assert_eq!(end["stream_id"], initial["stream_id"]);
+        assert_ne!(
+            end["stream_id"],
+            FrameStats::default().snapshot()["stream_id"]
+        );
+        assert_eq!(end["frame_seq"], FRAME_WINDOW + 2);
+        assert_eq!(end["history"].as_array().unwrap().len(), FRAME_WINDOW);
+        assert_eq!(end["history"][0], 3.0);
+    }
+
+    #[test]
     fn frame_stats_empty_is_zeroed() {
         let snapshot = FrameStats::default().snapshot();
         assert_eq!(snapshot["frames"], 0);
@@ -1026,7 +1056,10 @@ mod tests {
         // Espaço e símbolos simples.
         assert_eq!(keycode_for_char(' ').0, KeyCode::Space);
         assert_eq!(keycode_for_char('-').0, KeyCode::Minus);
-        assert_eq!(keycode_for_char('?').0, KeyCode::Unidentified(NativeKeyCode::Unidentified));
+        assert_eq!(
+            keycode_for_char('?').0,
+            KeyCode::Unidentified(NativeKeyCode::Unidentified)
+        );
     }
 }
 
@@ -1034,9 +1067,28 @@ mod tests {
 mod perf_tests {
     use super::*;
 
-    /// O handler devolve a tabela dos probes e o `reset` limpa-a.
+    #[test]
+    fn frame_measurement_uses_real_time_during_a_pause() {
+        let _guard = PROBES.lock().unwrap();
+        let mut app = App::new();
+        let mut real = Time::<Real>::default();
+        real.advance_by(std::time::Duration::from_millis(600));
+        app.insert_resource(real)
+            .insert_resource(Time::<()>::default())
+            .init_resource::<FrameStats>()
+            .add_systems(Last, record_frame);
+        app.update();
+        let snapshot = app.world().resource::<FrameStats>().snapshot();
+        assert_eq!(snapshot["clock"], "real");
+        assert_eq!(snapshot["max_ms"], 600.0);
+    }
+
+    // O acumulador de probes é global e record_frame também escreve nele.
+    static PROBES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn perf_lists_the_probe_table() {
+        let _guard = PROBES.lock().unwrap();
         bevy_ext_core::perf_probe::reset();
         {
             let _slow = bevy_ext_core::perf_probe::Probe::new("test.table_slow");

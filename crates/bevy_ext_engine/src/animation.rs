@@ -492,6 +492,8 @@ pub fn bind_animations(
         let mut transitions = AnimationTransitions::new();
         let mut player = AnimationPlayer::default();
         if let Some(loco) = locomotion {
+            transitions.play(&mut player, loco.blend, Duration::ZERO);
+            animator.current = Some(loco.blend);
             player.play(loco.idle).repeat();
             player.play(loco.walk).repeat();
             player.play(loco.run).repeat();
@@ -575,7 +577,9 @@ pub fn drive_locomotion_blend(
     let Some(loco) = animator.locomotion else {
         return;
     };
-    let target_blend = if active { 1.0 } else { 0.0 };
+    if !active {
+        return;
+    }
     let specs = [
         (loco.idle, weights.0, 1.0_f32),
         (
@@ -591,38 +595,14 @@ pub fn drive_locomotion_blend(
                 .clamp(speeds.scale_range.0, speeds.scale_range.1),
         ),
     ];
-    let needs_graph_mut = graphs.get(&handle.0).is_some_and(|graph| {
-        let blend_diff = graph
-            .get(loco.blend)
-            .is_some_and(|n| (n.weight - target_blend).abs() > 1e-5);
-        if !active {
-            return blend_diff;
-        }
-        blend_diff
-            || specs.iter().any(|(node, weight, _)| {
-                let w = weight.max(LOCOMOTION_MIN_WEIGHT);
-                graph
-                    .get(*node)
-                    .is_some_and(|n| (n.weight - w).abs() > 1e-5)
-            })
-    });
-    if needs_graph_mut {
-        let Some(mut graph) = graphs.get_mut(&handle.0) else {
-            return;
-        };
-        if let Some(node) = graph.get_mut(loco.blend) {
-            node.weight = target_blend;
-        }
-        if active {
-            for (node, weight, _) in specs {
-                if let Some(n) = graph.get_mut(node) {
-                    n.weight = weight.max(LOCOMOTION_MIN_WEIGHT);
-                }
+    // Só os pesos mudam. A topologia e as máscaras calculadas pelo Bevy
+    // continuam válidas, sem voltar a compilar o grafo a cada passo.
+    if let Some(graph) = graphs.get_mut_untracked(&handle.0) {
+        for (node, weight, _) in specs {
+            if let Some(n) = graph.get_mut(node) {
+                n.weight = weight.max(LOCOMOTION_MIN_WEIGHT);
             }
         }
-    }
-    if !active {
-        return;
     }
     let Ok((mut player, mut transitions)) = players.get_mut(animator.player) else {
         return;
@@ -1022,12 +1002,81 @@ pub fn sync_clip_speed(
     }
 }
 
+/// Pedido de um ciclo alternativo pelo jogo. O driver escolhe o ciclo ou o
+/// blend normal uma única vez por frame. Acções e estados aéreos têm prioridade.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct LocomotionVariant {
+    pub clip: &'static str,
+    pub speed: f32,
+}
+
+impl LocomotionVariant {
+    pub fn play(self, animator: &mut CharacterAnimator, players: &mut PlayerQuery) -> bool {
+        if animator.is_busy() {
+            return false;
+        }
+        let Some(node) = animator.node_matching(|name| name == self.clip) else {
+            return false;
+        };
+        let Ok((mut player, mut transitions)) = players.get_mut(animator.player) else {
+            return false;
+        };
+        if transitions.get_main_animation() != Some(node) {
+            transitions.play(&mut player, node, CLIP_BLEND).repeat();
+        }
+        if let Some(active) = player.animation_mut(node) {
+            active.set_speed(self.speed);
+        }
+        animator.current = Some(node);
+        true
+    }
+}
+
+/// O Bevy aplica o peso de ActiveAnimation às folhas, mas no nó Blend
+/// lê só AnimationGraphNode.weight. Copiar o peso da transição após
+/// advance_transitions e antes de animate_targets mantém os dois lados do
+/// cross-fade complementares, mesmo ao interromper uma transição a meio.
+pub fn sync_locomotion_weight(
+    animators: Query<&CharacterAnimator, Without<ManualAnimation>>,
+    players: Query<(
+        &AnimationPlayer,
+        &AnimationGraphHandle,
+        &AnimationTransitions,
+    )>,
+    mut graphs: ResMut<Assets<AnimationGraph>>,
+) {
+    for animator in &animators {
+        let Some(loco) = animator.locomotion else {
+            continue;
+        };
+        let Ok((player, handle, transitions)) = players.get(animator.player) else {
+            continue;
+        };
+        if transitions.get_main_animation().is_none() {
+            continue;
+        }
+        let weight = player.animation(loco.blend).map_or(0.0, |a| a.weight());
+        if let Some(graph) = graphs.get_mut_untracked(&handle.0)
+            && let Some(node) = graph.get_mut(loco.blend)
+        {
+            node.weight = weight;
+        }
+    }
+}
+
+/// Posição interpolada no instante de render. Sem ela, o driver usa o
+/// Transform físico. O jogo publica a mesma amostra que conduz a câmara.
+#[derive(Component, Default)]
+pub struct LocomotionPosition(pub Option<Vec3>);
+
 pub fn drive_player_animation(
     mut heroes: Query<(
         &Transform,
         &bevy_ext_core::Player,
         &mut CharacterAnimator,
         Option<&bevy_ext_core::animation::AnimStateOverride>,
+        Option<&LocomotionVariant>,
+        Option<&LocomotionPosition>,
         // As nominais dos CLIPS do rig do herói (o Vael mediu os do
         // `hero_lod0.glb`: walk ≈ 0.75 m/s, run ≈ 4.1). Sem perfil, o
         // `MotionSpeeds::HERO` de sempre (o herói do exemplo standalone).
@@ -1040,7 +1089,8 @@ pub fn drive_player_animation(
     time: Res<Time>,
 ) {
     let dt = time.delta_secs().max(1e-4);
-    for (transform, hero, mut animator, anim_override, profile) in &mut heroes {
+    for (transform, hero, mut animator, anim_override, variant, sample, profile) in &mut heroes {
+        let position = sample.and_then(|s| s.0).unwrap_or(transform.translation);
         // O perfil é o do RIG (o que os clips dele andam de facto); o padrão do
         // herói (`MotionSpeeds::HERO`) assume 4/6 m/s, que é o que um `hero_lod0`
         // do pipeline NÃO anda — o clip `walk` é um passo de ~0.75 m/s. A 4 m/s
@@ -1060,11 +1110,11 @@ pub fn drive_player_animation(
         // a divisão `vel * dt_N / dt_{N+1}` inflacionava a velocidade medida
         // acima de `gates.run`, disparando corrida em plena marcha.
         if hero.grounded && controller_speed < 1e-3 {
-            animator.last_pos = Some(transform.translation);
+            animator.last_pos = Some(position);
         }
         let mut state = advance_motion(
             &mut animator,
-            transform.translation,
+            position,
             hero.grounded,
             hero.vel_y,
             dt,
@@ -1096,9 +1146,10 @@ pub fn drive_player_animation(
         if let Some(Some(forced)) = anim_override.map(|o| o.0) {
             state = forced;
         }
-        let blended = animator.locomotion.is_some()
-            && !animator.is_busy()
-            && matches!(state, AnimState::Idle | AnimState::Walk | AnimState::Run);
+        let grounded_cycle = matches!(state, AnimState::Idle | AnimState::Walk | AnimState::Run);
+        let custom = grounded_cycle && variant.is_some_and(|v| v.play(&mut animator, &mut players));
+        let blended =
+            grounded_cycle && !custom && animator.locomotion.is_some() && !animator.is_busy();
         if let Ok(handle) = handles.get(animator.player) {
             let weights = locomotion_weights(animator.speed, gates, speeds);
             drive_locomotion_blend(
@@ -1111,7 +1162,7 @@ pub fn drive_player_animation(
                 blended,
             );
         }
-        if !blended {
+        if !blended && !custom {
             play_state(&mut animator, &mut players, state);
         } else {
             animator.state = Some(state);
@@ -1126,7 +1177,7 @@ pub fn drive_player_animation(
         {
             play_action(&mut animator, &mut players, node, ACTION_BLEND, false);
         }
-        if animator.locomotion.is_none() {
+        if !custom && animator.locomotion.is_none() {
             sync_clip_speed(&animator, &mut players, state, speeds);
         }
     }
@@ -1215,8 +1266,6 @@ pub fn play_pending_gestures(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     use super::*;
 
     /// Água: nadar com velocidade, boiar parado, e nada fora de água.

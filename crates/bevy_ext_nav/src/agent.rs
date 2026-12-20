@@ -68,31 +68,52 @@ pub fn default_profile(hostile: bool, fsm: bool) -> NavProfile {
     }
 }
 
-/// Gives every character an agent, and the hero a character body to avoid.
-///
-/// Runs every frame because creatures respawn and spawner groups stream in; the
-/// query filters on "has locomotion but no agent yet", so the steady-state cost
-/// is an empty iteration.
+/// Distância XZ (m) do herói dentro da qual uma criatura ganha `Agent3d` no
+/// arquipélago (reduz o custo por frame de `update_archipelagos` sem afectar
+/// combate ou aldeões próximos).
+const NAV_ATTACH_RADIUS: f32 = 85.0;
+/// Banda de histerese para desanexar agentes que ficaram fora do raio activo.
+const NAV_DETACH_RADIUS: f32 = 105.0;
+
+/// Gives every nearby character an agent, detaches far ones outside the active
+/// navmesh tile, and gives the hero a character body to avoid.
 #[allow(clippy::type_complexity)]
 pub fn attach_nav_agents(
     mut commands: Commands,
     config: Res<crate::NavConfig>,
     archipelago: Option<Res<NavArchipelago>>,
+    hero_transforms: Query<&GlobalTransform, With<Player>>,
     fresh: Query<
         (
             Entity,
+            Option<&GlobalTransform>,
             Option<&NavProfile>,
             Has<Hostile>,
             Has<EnemyCreature>,
         ),
         (With<AiLocomotion>, Without<Agent3d>),
     >,
+    attached: Query<(Entity, &GlobalTransform), (With<AiLocomotion>, With<Agent3d>)>,
     hero: Query<Entity, (With<Player>, Without<Character<ThreeD>>)>,
 ) {
     let Some(archipelago) = archipelago else {
         return;
     };
-    for (entity, profile, hostile, fsm) in &fresh {
+    let heroes: Vec<Vec2> = hero_transforms
+        .iter()
+        .map(|tf| tf.translation().xz())
+        .collect();
+    let attach_sq = NAV_ATTACH_RADIUS * NAV_ATTACH_RADIUS;
+    let detach_sq = NAV_DETACH_RADIUS * NAV_DETACH_RADIUS;
+    for (entity, transform, profile, hostile, fsm) in &fresh {
+        if !heroes.is_empty()
+            && let Some(tf) = transform
+        {
+            let pos = tf.translation().xz();
+            if heroes.iter().all(|h| h.distance_squared(pos) > attach_sq) {
+                continue;
+            }
+        }
         let profile = profile
             .copied()
             .unwrap_or_else(|| default_profile(hostile, fsm));
@@ -119,6 +140,21 @@ pub fn attach_nav_agents(
             profile,
         ));
     }
+    if !heroes.is_empty() {
+        for (entity, tf) in &attached {
+            let pos = tf.translation().xz();
+            if heroes.iter().all(|h| h.distance_squared(pos) > detach_sq) {
+                commands.entity(entity).remove::<(
+                    Agent3dBundle,
+                    Velocity3d,
+                    AgentTarget3d,
+                    AgentDesiredVelocity3d,
+                    AgentState,
+                    AgentTypeIndexCostOverrides,
+                )>();
+            }
+        }
+    }
     // The hero is an obstacle to be steered around, never a thing to be
     // pathed: it has its own controller.
     for entity in &hero {
@@ -140,7 +176,10 @@ pub fn attach_nav_agents(
 /// à frente dele.
 pub fn sync_hero_velocity(mut hero: Query<(&Player, &mut Velocity3d)>) {
     for (player, mut velocity) in &mut hero {
-        velocity.velocity = Vec3::new(player.vel_x, 0.0, player.vel_z);
+        let next = Vec3::new(player.vel_x, 0.0, player.vel_z);
+        if velocity.as_ref().velocity.distance_squared(next) > 1e-6 {
+            velocity.velocity = next;
+        }
     }
 }
 
@@ -167,11 +206,18 @@ pub fn push_nav_targets(
         let speed = desired.length();
         if speed <= 1e-3 {
             // Standing still: drop the target so landmass stops pathing, but
-            // keep the agent registered so others still avoid it.
-            *target = AgentTarget3d::None;
-            settings.desired_speed = 0.0;
-            settings.max_speed = 0.0;
-            velocity.velocity = Vec3::ZERO;
+            // keep the agent registered so others still avoid it. Guard writes
+            // so idle agents do not dirty components every frame.
+            if !matches!(*target.as_ref(), AgentTarget3d::None) {
+                *target = AgentTarget3d::None;
+            }
+            if settings.as_ref().desired_speed != 0.0 || settings.as_ref().max_speed != 0.0 {
+                settings.desired_speed = 0.0;
+                settings.max_speed = 0.0;
+            }
+            if velocity.as_ref().velocity != Vec3::ZERO {
+                velocity.velocity = Vec3::ZERO;
+            }
             continue;
         }
         let here = global.translation();

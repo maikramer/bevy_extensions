@@ -33,8 +33,15 @@ pub enum UiEvent {
     TextChanged { id: String, text: String },
     /// Um `<UiCheck>` ligou ou desligou.
     CheckedChanged { id: String, checked: bool },
-    /// Um input recebeu (`true`) ou perdeu (`false`) o teclado.
-    FocusChanged { id: String, focused: bool },
+    /// Um input recebeu (`true`) ou perdeu (`false`) o teclado. No blur,
+    /// `key` diz a tecla que o causou (`"enter"`/`"escape"`); `None` = clique
+    /// fora ou foco movido por script. Sem isto o Esc e o Enter eram o mesmo
+    /// evento e o Esc numa barra de resposta ENVIAVA o texto.
+    FocusChanged {
+        id: String,
+        focused: bool,
+        key: Option<&'static str>,
+    },
     /// A aba activa de um grupo mudou.
     TabChanged { group: String, tab: String },
     /// Um `viber.ui.tween` explícito terminou.
@@ -155,6 +162,7 @@ pub fn collect_ui_widget_events(
     registry: Res<UiRegistry>,
     focus: Res<UiFocusedInput>,
     tabs: Res<super::modal::UiTabs>,
+    mut blur_key: ResMut<super::widgets::UiBlurKey>,
     sliders: Query<
         (Entity, &UiId, &super::widgets::UiSlider),
         bevy::ecs::query::Changed<super::widgets::UiSlider>,
@@ -245,15 +253,26 @@ pub fn collect_ui_widget_events(
         if let Some(previous) = *last_focus
             && let Some(id) = id_of(previous)
         {
-            events.push(UiEvent::FocusChanged { id, focused: false });
+            events.push(UiEvent::FocusChanged {
+                id,
+                focused: false,
+                key: blur_key.0,
+            });
         }
         if let Some(current) = focus.0
             && let Some(id) = id_of(current)
         {
-            events.push(UiEvent::FocusChanged { id, focused: true });
+            events.push(UiEvent::FocusChanged {
+                id,
+                focused: true,
+                key: None,
+            });
         }
         *last_focus = focus.0;
     }
+    // A tecla do blur vale um frame: o blur chega aqui no frame seguinte ao
+    // Enter/Esc (o foco muda no `StyleLate`); depois disso é velha.
+    blur_key.0 = None;
     // Abas: diff de group→tab activo.
     if tabs.is_changed() {
         for (group, tab) in &tabs.active {

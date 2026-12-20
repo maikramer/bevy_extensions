@@ -343,6 +343,16 @@ pub enum ScriptCommand {
         radius: f32,
         strength: f32,
     },
+    /// Escultura volumétrica (`viber.sculpt`): cava (`dig = true`) ou enche
+    /// uma esfera (`a == b`) ou cápsula `a → b` no campo voxel. A integração
+    /// enfileira-a na `VoxelEditQueue`.
+    Sculpt {
+        dig: bool,
+        a: Vec3,
+        b: Vec3,
+        radius: f32,
+        roughness: f32,
+    },
     // ── F7-b (fala/UI de texto/acessibilidade) ───────────────────────────
     /// Fala (`viber.say(texto[, segs][, orador])`): o jogo apresenta no
     /// balão próprio (`ExternalSayPresenter`); sem ele, o balão nativo.

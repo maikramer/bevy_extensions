@@ -751,9 +751,12 @@ pub fn install_ui_api(lua: &Lua, state: &UiScriptState) -> mlua::Result<()> {
                             entry.set("id", id.clone())?;
                             entry.set("checked", *checked)?;
                         }
-                        UiEvent::FocusChanged { id, focused } => {
+                        UiEvent::FocusChanged { id, focused, key } => {
                             entry.set("id", id.clone())?;
                             entry.set("focused", *focused)?;
+                            if let Some(key) = key {
+                                entry.set("key", *key)?;
+                            }
                         }
                         UiEvent::TabChanged { group, tab } => {
                             entry.set("group", group.clone())?;
@@ -820,39 +823,43 @@ pub fn install_ui_api(lua: &Lua, state: &UiScriptState) -> mlua::Result<()> {
             "tween",
             lua.create_function(
                 move |lua, (id, spec): (String, Table)| -> mlua::Result<()> {
-                    let tween_value =
-                        |lua: &Lua, value: mlua::Value| -> Option<super::tween::TweenValue> {
-                            match value {
-                                Value::Number(n) => Some(super::tween::TweenValue::Num(
-                                    super::tween::NumUnit::Px,
-                                    n as f32,
-                                )),
-                                Value::Integer(n) => Some(super::tween::TweenValue::Num(
-                                    super::tween::NumUnit::Px,
-                                    n as f32,
-                                )),
-                                Value::String(text) => {
-                                    let text = text.to_string_lossy();
-                                    super::style::parse_color(text.trim())
-                                        .map(super::tween::TweenValue::Color)
-                                }
-                                Value::Table(table) => {
-                                    // aceita também {r,g,b} / {r,g,b,a} 0..1
-                                    let channel = |key: &str| -> Option<f32> {
-                                        table.get::<f64>(key).ok().map(|v| v as f32)
-                                    };
-                                    let (r, g, b) = (channel("r")?, channel("g")?, channel("b")?);
-                                    let a = channel("a").unwrap_or(1.0);
-                                    Some(super::tween::TweenValue::Color(
-                                        bevy::color::Color::srgba(r, g, b, a),
-                                    ))
-                                }
-                                _ => {
-                                    let _ = lua;
-                                    None
-                                }
+                    let tween_value = |lua: &Lua,
+                                       value: mlua::Value|
+                     -> Option<super::tween::TweenValue> {
+                        match value {
+                            Value::Number(n) if n.is_finite() => Some(
+                                super::tween::TweenValue::Num(super::tween::NumUnit::Px, n as f32),
+                            ),
+                            Value::Integer(n) => Some(super::tween::TweenValue::Num(
+                                super::tween::NumUnit::Px,
+                                n as f32,
+                            )),
+                            Value::String(text) => {
+                                let text = text.to_string_lossy();
+                                super::style::parse_color(text.trim())
+                                    .map(super::tween::TweenValue::Color)
                             }
-                        };
+                            Value::Table(table) => {
+                                // aceita também {r,g,b} / {r,g,b,a} 0..1
+                                let channel = |key: &str| -> Option<f32> {
+                                    table
+                                        .get::<f64>(key)
+                                        .ok()
+                                        .filter(|v| v.is_finite())
+                                        .map(|v| v as f32)
+                                };
+                                let (r, g, b) = (channel("r")?, channel("g")?, channel("b")?);
+                                let a = channel("a").unwrap_or(1.0);
+                                Some(super::tween::TweenValue::Color(bevy::color::Color::srgba(
+                                    r, g, b, a,
+                                )))
+                            }
+                            _ => {
+                                let _ = lua;
+                                None
+                            }
+                        }
+                    };
                     let property: String = spec.get("property")?;
                     let Some(field) = super::tween::StyleField::parse(&property) else {
                         warn!("ui: tween `{property}` não é um campo animável — pedido ignorado");
@@ -1181,7 +1188,10 @@ pub fn apply_ui_commands(
             | UiCommand::ClearStyle { id } => id,
             // These address a group / the game / a data source, not an element.
             UiCommand::SetScale(value) => {
-                info.user_scale.0 = value.clamp(0.5, 3.0);
+                // `clamp` deixa o NaN passar: a escala da UI inteira ia a NaN.
+                if value.is_finite() {
+                    info.user_scale.0 = value.clamp(0.5, 3.0);
+                }
                 continue;
             }
             UiCommand::SelectTab { group, tab } => {
@@ -1237,6 +1247,9 @@ pub fn apply_ui_commands(
                     text.0 = value;
                 }
             }
+            // Um `0/0` do Lua: o `clamp` deixa o NaN passar e a barra ia
+            // para o Taffy com `Val::Percent(NaN)`. Fica como estava.
+            UiCommand::SetValue { value, .. } if !value.is_finite() => {}
             UiCommand::SetValue { value, .. } => {
                 if let Some(mut bar) = bar {
                     bar.value = value;
@@ -1545,6 +1558,28 @@ pub struct UiPublishInfo<'w, 's> {
         Query<'w, 's, (Entity, &'static UiClasses), bevy::ecs::query::Changed<UiClasses>>,
     /// Estado de hover para `read().hovered` e `:hover` no `query`.
     pub interactions: Query<'w, 's, &'static Interaction>,
+    /// Sonda leve para saltar a varredura completa de `registry.by_id` nos
+    /// frames em que nenhum texto, widget, visibilidade, hover ou layout mudou.
+    #[allow(clippy::type_complexity)]
+    pub any_changed: Query<
+        'w,
+        's,
+        (),
+        Or<(
+            Changed<Text>,
+            Changed<Visibility>,
+            Changed<Interaction>,
+            Changed<ComputedNode>,
+            Changed<UiGlobalTransform>,
+            Changed<UiBar>,
+            Changed<UiCooldown>,
+            Changed<super::widgets::UiSlider>,
+            Changed<UiCheck>,
+            Changed<UiInput>,
+            Added<UiDisabled>,
+        )>,
+    >,
+    pub removed_disabled: RemovedComponents<'w, 's, UiDisabled>,
 }
 
 /// Republishes the frame's bindings, element state and clicks into the
@@ -1598,7 +1633,17 @@ pub fn publish_ui_script_view(
     // e o `text.clone()` por elemento registado eram centenas de alocações de
     // `String` em cada frame (HUD + menu + profiler), com o valor quase sempre
     // igual ao da véspera. Só as entradas cujo elemento saiu do registry caem.
-    if let Ok(mut elements) = state.view.elements.lock() {
+    let mut info = info;
+    let elements_dirty = registry.is_changed()
+        || data.is_changed()
+        || clicks.is_changed()
+        || modals.is_changed()
+        || tabs.is_changed()
+        || scale.is_changed()
+        || !info.any_changed.is_empty()
+        || !info.removed_disabled.is_empty();
+    info.removed_disabled.clear();
+    if elements_dirty && let Ok(mut elements) = state.view.elements.lock() {
         elements.retain(|id, _| registry.by_id.contains_key(id.as_str()));
         for (id, &entity) in &registry.by_id {
             // (bar, cooldown, slider, check, input) — whichever this entity has.
@@ -1784,6 +1829,62 @@ pub fn publish_ui_script_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `viber.ui.set_value("hp", 0/0)`: a barra fica como estava em vez de ir
+    /// para o Taffy com `Val::Percent(NaN)`.
+    #[test]
+    fn set_value_ignores_non_finite_numbers() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<UiScriptState>()
+            .init_resource::<UiRegistry>()
+            .init_resource::<super::super::modal::UiTabs>()
+            .init_resource::<super::super::list::UiLists>()
+            .init_resource::<UiFocusedInput>()
+            .init_resource::<super::super::scale::UiUserScale>()
+            .add_message::<super::super::actions::UiAction>()
+            .add_systems(Update, apply_ui_commands);
+        let fill = app.world_mut().spawn(Node::default()).id();
+        let bar = app
+            .world_mut()
+            .spawn(UiBar {
+                value: 0.5,
+                fill,
+                vertical: false,
+            })
+            .id();
+        app.world_mut()
+            .resource_mut::<UiRegistry>()
+            .by_id
+            .insert("hp".into(), bar);
+        let state = app.world().resource::<UiScriptState>();
+        for value in [f32::NAN, f32::INFINITY] {
+            state.queue.push(UiCommand::SetValue {
+                id: "hp".into(),
+                value,
+            });
+        }
+        let scale = app.world().resource::<super::super::scale::UiUserScale>().0;
+        app.world()
+            .resource::<UiScriptState>()
+            .queue
+            .push(UiCommand::SetScale(f32::NAN));
+        app.update();
+        assert_eq!(app.world().get::<UiBar>(bar).map(|b| b.value), Some(0.5));
+        assert_eq!(
+            app.world().resource::<super::super::scale::UiUserScale>().0,
+            scale
+        );
+        app.world()
+            .resource::<UiScriptState>()
+            .queue
+            .push(UiCommand::SetValue {
+                id: "hp".into(),
+                value: 0.25,
+            });
+        app.update();
+        assert_eq!(app.world().get::<UiBar>(bar).map(|b| b.value), Some(0.25));
+    }
 
     #[test]
     fn test_lua_table_to_node_builds_addressable_subtree() {
