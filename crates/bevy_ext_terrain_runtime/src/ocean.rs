@@ -89,6 +89,106 @@ impl OceanSpec {
     fn over_land(&self, grid: &BrushGrid) -> WaterMeshData {
         Sheet::new(self, grid).mesh()
     }
+
+    /// Parte a lâmina do oceano em telhas espaciais (`chunk_size` m) com buffers
+    /// compactados e SEM triângulos inteiramente enterrados em terra seca.
+    ///
+    /// Cada telha devolve a superfície e (se houver água funda ≥ 5 m) o seu
+    /// fundo opaco (`deep_water_underlay`) já compactado. Assim, no interior do
+    /// continente o frustum culling corta 100 % dos ~1,15 M de triângulos do
+    /// oceano sem mudar um único píxel na costa ou no mar aberto.
+    pub(crate) fn mesh_chunks(
+        &self,
+        grid: &BrushGrid,
+        chunk_size: f32,
+    ) -> Vec<(WaterMeshData, Option<crate::mesh::ChunkMeshData>)> {
+        let full = self.mesh(grid);
+        let half = grid.world_size() * 0.5;
+        let chunk_size = chunk_size.max(64.0);
+        // Dentro de `[-half, half]` (a costa) parte em telhas de `chunk_size` m;
+        // fora dele (o mar aberto até ±20 km) agrupa em 4 quadrantes externos.
+        // Partir o mar aberto a 512 m criava >11 000 entidades de malha.
+        let mut buckets: HashMap<(i32, i32), Vec<[u32; 3]>> = HashMap::new();
+        for tri in full.mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = *tri;
+            // Célula inteiramente seca: Sheet::straddles já verificou os 9
+            // pontos, logo todos os 3 vértices a `DRY_M` significam terra seca
+            // (debaixo do terreno, invisível).
+            if full.mesh.uvs[a as usize][1] <= DRY_M + 1e-4
+                && full.mesh.uvs[b as usize][1] <= DRY_M + 1e-4
+                && full.mesh.uvs[c as usize][1] <= DRY_M + 1e-4
+            {
+                continue;
+            }
+            let pa = full.mesh.positions[a as usize];
+            let pb = full.mesh.positions[b as usize];
+            let pc = full.mesh.positions[c as usize];
+            let cx = (pa[0] + pb[0] + pc[0]) / 3.0;
+            let cz = (pa[2] + pb[2] + pc[2]) / 3.0;
+            let key = if cx.abs() <= half && cz.abs() <= half {
+                ((cx / chunk_size).floor() as i32, (cz / chunk_size).floor() as i32)
+            } else {
+                (if cx >= 0.0 { 10_000 } else { -10_000 }, if cz >= 0.0 { 10_000 } else { -10_000 })
+            };
+            buckets.entry(key).or_default().push([a, b, c]);
+        }
+        let mut keys: Vec<(i32, i32)> = buckets.keys().copied().collect();
+        keys.sort_unstable();
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let tris = &buckets[&key];
+            let mut surf = WaterMeshData::default();
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            let mut remap_surf = |old: u32, surf: &mut WaterMeshData| -> u32 {
+                *remap.entry(old).or_insert_with(|| {
+                    let idx = surf.mesh.positions.len() as u32;
+                    let i = old as usize;
+                    surf.mesh.positions.push(full.mesh.positions[i]);
+                    surf.mesh.normals.push(full.mesh.normals[i]);
+                    surf.mesh.uvs.push(full.mesh.uvs[i]);
+                    surf.mesh.colors.push(full.mesh.colors[i]);
+                    surf.uv_b.push(full.uv_b[i]);
+                    idx
+                })
+            };
+            for &[a, b, c] in tris {
+                let na = remap_surf(a, &mut surf);
+                let nb = remap_surf(b, &mut surf);
+                let nc = remap_surf(c, &mut surf);
+                surf.mesh.indices.extend_from_slice(&[na, nb, nc]);
+            }
+            // Underlay compacto só com os triângulos de mar profundo desta telha.
+            let mut deep = crate::mesh::ChunkMeshData::default();
+            let mut dmap: HashMap<u32, u32> = HashMap::new();
+            for &[a, b, c] in tris {
+                if full.mesh.uvs[a as usize][1] >= 5.0
+                    && full.mesh.uvs[b as usize][1] >= 5.0
+                    && full.mesh.uvs[c as usize][1] >= 5.0
+                {
+                    let mut map_v = |old: u32| -> u32 {
+                        *dmap.entry(old).or_insert_with(|| {
+                            let idx = deep.positions.len() as u32;
+                            let i = old as usize;
+                            let mut pos = full.mesh.positions[i];
+                            pos[1] -= 0.30;
+                            deep.positions.push(pos);
+                            deep.normals.push(full.mesh.normals[i]);
+                            deep.uvs.push(full.mesh.uvs[i]);
+                            deep.colors.push(full.mesh.colors[i]);
+                            idx
+                        })
+                    };
+                    let na = map_v(a);
+                    let nb = map_v(b);
+                    let nc = map_v(c);
+                    deep.indices.extend_from_slice(&[na, nb, nc]);
+                }
+            }
+            let underlay = (!deep.indices.is_empty()).then_some(deep);
+            out.push((surf, underlay));
+        }
+        out
+    }
 }
 
 fn push(data: &mut WaterMeshData, x: f32, z: f32, depth: f32, spec: &OceanSpec) -> u32 {
@@ -104,6 +204,7 @@ fn push(data: &mut WaterMeshData, x: f32, z: f32, depth: f32, spec: &OceanSpec) 
 /// Uma superfície opaca sob o mar profundo dá profundidade ao céu e às nuvens
 /// mesmo onde já não há terreno. Fica abaixo das ondas e fora das praias,
 /// que continuam a usar a profundidade do fundo verdadeiro.
+#[allow(dead_code)]
 pub(crate) fn deep_water_underlay(data: &WaterMeshData) -> crate::mesh::ChunkMeshData {
     let mut mesh = data.mesh.clone();
     mesh.indices = data
@@ -529,5 +630,42 @@ mod tests {
         // leem o fundo verdadeiro.
         let deep = data.mesh.uvs.iter().filter(|uv| (uv[1] - 35.0).abs() < 1e-3).count();
         assert_eq!(deep, 43 * 43 - 41 * 41);
+    }
+
+    /// `mesh_chunks` descarta triângulos secos enterrados sob o continente,
+    /// parte o mar em telhas e compacta os buffers de vértices (superfície + fundo).
+    #[test]
+    fn mesh_chunks_culls_dry_land_and_splits_into_compact_tiles() {
+        let mut g = BrushGrid::new(vec![0; 560 * 560], 560, 560, 560.0, 50.0, 0.0).expect("grid");
+        g.begin_stroke("continente");
+        for z in 0..560 {
+            for x in 0..560 {
+                let p = g.cell_center(x, z);
+                // Metade oeste (x < 0) é terra alta (20 m); metade leste é mar (2 m).
+                g.set_cell_height(x, z, if p.x < 0.0 { 20.0 } else { 2.0 });
+            }
+        }
+        g.commit_stroke();
+        let chunks = spec().mesh_chunks(&g, 140.0);
+        assert!(chunks.len() >= 4, "esperava várias telhas, vieram {}", chunks.len());
+        let total_tris: usize = chunks.iter().map(|(s, _)| s.mesh.indices.len() / 3).sum();
+        let full_tris = spec().mesh(&g).mesh.indices.len() / 3;
+        // Quase metade do domínio é terra seca e deve desaparecer.
+        assert!(total_tris < full_tris * 7 / 10, "seco não cortado: {total_tris} vs {full_tris}");
+        for (surf, underlay) in &chunks {
+            assert!(!surf.mesh.positions.is_empty());
+            assert!(surf.mesh.positions.len() <= surf.mesh.indices.len());
+            if let Some(u) = underlay {
+                assert!(!u.indices.is_empty());
+                assert!(u.positions.len() <= u.indices.len());
+            }
+        }
+        let wide = OceanSpec { min: Vec2::splat(-20_000.0), max: Vec2::splat(20_000.0), ..spec() };
+        let wide_chunks = wide.mesh_chunks(&g, 140.0);
+        assert!(
+            wide_chunks.len() <= 24,
+            "mar aberto deve agrupar em 4 quadrantes externos, vieram {}",
+            wide_chunks.len()
+        );
     }
 }

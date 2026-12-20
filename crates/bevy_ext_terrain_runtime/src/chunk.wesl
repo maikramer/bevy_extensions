@@ -313,13 +313,17 @@ fn snow_depth_at(slot: u32, params: TerrainChunkParams, world_pos: vec3<f32>) ->
     let uv = (world_pos.xz - params.snow.xy) / span;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     let inside_k = hermite(0.0, 0.06, edge);
-    let far_d = max(params.snow_b.x, perennial_snow_depth(world_pos, params));
-    var d = far_d;
+    var local_depth = 0.0;
     if (inside_k > 0.0) {
         let v = map_level(slot, B_SNOW, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0))).r;
-        d = mix(far_d, v * v * params.snow_b.y, inside_k);
+        local_depth = v * v * params.snow_b.y;
+        // Só a borda mistura o mapa local com a zona perene.
+        if (inside_k == 1.0) {
+            return local_depth;
+        }
     }
-    return d;
+    let far_d = max(params.snow_b.x, perennial_snow_depth(world_pos, params));
+    return mix(far_d, local_depth, inside_k);
 }
 
 /// Superfície do manto: a profundidade com ondulação de vento (dunas de
@@ -521,7 +525,12 @@ fn fragment(
     let slot = mesh[in.instance_index].material_and_lightmap_bind_group_slot & 0xffffu;
     @else
     let slot = 0u;
-    var params = terrain_params(slot);
+    // O índice da camada varia por pixel. Indexar na tabela GPU evita uma
+    // cópia privada das quatro tabelas de estilos para cada fragmento.
+    @if(BINDLESS)
+    let params = &params_array[material_indices[slot].material];
+    @else
+    let params = &params_direct;
 
     let world = in.world_position.xyz;
     let normal = select(-in.world_normal, in.world_normal, is_front);
@@ -542,10 +551,13 @@ fn fragment(
         p3.r,
     );
     // As 4 camadas mais fortes deste pixel (inserção ordenada).
-    var ids = array<u32, 4>(0u, 0u, 0u, 0u);
-    var ws = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
+    var ids = vec4<u32>(0u);
+    var ws = vec4<f32>(0.0);
     for (var i = 0u; i < LAYERS; i++) {
         var v = w[i];
+        if (v <= ws.w) {
+            continue;
+        }
         var id = i;
         for (var k = 0u; k < 4u; k++) {
             if (v > ws[k]) {
@@ -595,7 +607,7 @@ fn fragment(
     for (var k = 0u; k < 4u; k++) {
         let wk = ws[k] / wtop;
         if (wk <= WEIGHT_EPSILON) {
-            continue;
+            break;
         }
         let li = ids[k];
         if (wall_certain) {
@@ -704,8 +716,11 @@ fn fragment(
             region = clamp(in.color.a, 0.0, 1.0);
             wall = clamp(in.color.r, 0.0, 1.0);
         }
-        let brow_n = (vnoise(world.xz * 0.32) - 0.5) * 0.16
-            + (vnoise(vec2<f32>(world.x + world.z, world.y) * 0.75) - 0.5) * 0.08;
+        var brow_n = 0.0;
+        if (slope > 0.04 || overhang > 0.0) {
+            brow_n = (vnoise(world.xz * 0.32) - 0.5) * 0.16
+                + (vnoise(vec2<f32>(world.x + world.z, world.y) * 0.75) - 0.5) * 0.08;
+        }
         // On unmarked hills the baked bedrock weight distinguishes an exposed
         // spur from gravel in a hollow, even when their normals match.
         let rock = u32(params.world.w);
@@ -867,13 +882,14 @@ fn fragment(
             }
         }
         // Humic/moss collar along lush cliff shoulders & damp ledges; skipped on dry dunes.
-        let moss_n = vnoise(world.xz * 0.17) * 0.6 + vnoise(world.xz * 0.51) * 0.4;
         let moss_band = smoothstep(0.10, 0.20, slope) * (1.0 - smoothstep(0.50, 0.78, slope))
             * smoothstep(-0.05, 0.20, geom_n.y);
-        let moss = params.walls_b.z * region * biome_green * moss_band * (1.0 - flat_mix)
-            * smoothstep(0.48, 0.78, moss_n)
-            * mix(0.55, 1.25, wall);
-        albedo = mix(albedo, vec3<f32>(0.16, 0.23, 0.08), clamp(moss, 0.0, 0.82));
+        let moss_base = params.walls_b.z * region * biome_green * moss_band * (1.0 - flat_mix);
+        if (moss_base > 0.001) {
+            let moss_n = vnoise(world.xz * 0.17) * 0.6 + vnoise(world.xz * 0.51) * 0.4;
+            let moss = moss_base * smoothstep(0.48, 0.78, moss_n) * mix(0.55, 1.25, wall);
+            albedo = mix(albedo, vec3<f32>(0.16, 0.23, 0.08), clamp(moss, 0.0, 0.82));
+        }
     }
 
     // ── Margem erodida & humidade capilar (splat3.g = wet_rim, splat3.b = erosion) ─
@@ -973,28 +989,30 @@ fn fragment(
     var snow_cav = 0.0;
     let geo_n = safe_normalize(normal, vec3<f32>(0.0, 1.0, 0.0));
     if (params.snow.w > 0.5) {
-        let depth = snow_depth_at(slot, params, world);
-        snow_d = snow_relief(world.xz, depth);
-        // Depressões do relevo (vale de duna) mais azuis: sob luz difusa é a
-        // pista que mostra o volume.
-        snow_cav = clamp((depth - snow_d) / max(depth, 0.02) * 2.2, 0.0, 1.0);
-        // Manto fino rompe em manchas: o limiar segue um ruído de ~1 m.
-        let patchy = 0.55 + 0.6 * vnoise(world.xz * 0.9 + vec2<f32>(3.7, 11.2))
-            + 0.25 * vnoise(world.xz * 3.3);
-        let cover = hermite(0.0, 1.0, snow_d / 0.035 * patchy);
-        snow_k = facing_snow(cover, geo_n.y);
-        if (snow_k > 0.001 && view_dist < 90.0) {
-            // Relevo fino por pixel (as cristas de vento são menores que a
-            // malha): diferenças centrais da superfície.
-            let e = 0.18;
-            let gx = (snow_relief(world.xz + vec2<f32>(e, 0.0), depth)
-                - snow_relief(world.xz - vec2<f32>(e, 0.0), depth)) / (2.0 * e);
-            let gz = (snow_relief(world.xz + vec2<f32>(0.0, e), depth)
-                - snow_relief(world.xz - vec2<f32>(0.0, e), depth)) / (2.0 * e);
-            let fine = normalize(geo_n - vec3<f32>(gx, 0.0, gz) * hermite(90.0, 30.0, view_dist));
-            n = normalize(mix(n, fine, snow_k));
-        } else if (snow_k > 0.001) {
-            n = normalize(mix(n, geo_n, snow_k));
+        let depth = snow_depth_at(slot, *params, world);
+        if (depth > 1.0e-4) {
+            snow_d = snow_relief(world.xz, depth);
+            // Depressões do relevo (vale de duna) mais azuis: sob luz difusa é a
+            // pista que mostra o volume.
+            snow_cav = clamp((depth - snow_d) / max(depth, 0.02) * 2.2, 0.0, 1.0);
+            // Manto fino rompe em manchas: o limiar segue um ruído de ~1 m.
+            let patchy = 0.55 + 0.6 * vnoise(world.xz * 0.9 + vec2<f32>(3.7, 11.2))
+                + 0.25 * vnoise(world.xz * 3.3);
+            let cover = hermite(0.0, 1.0, snow_d / 0.035 * patchy);
+            snow_k = facing_snow(cover, geo_n.y);
+            if (snow_k > 0.001 && view_dist < 90.0) {
+                // Relevo fino por pixel (as cristas de vento são menores que a
+                // malha): diferenças centrais da superfície.
+                let e = 0.18;
+                let gx = (snow_relief(world.xz + vec2<f32>(e, 0.0), depth)
+                    - snow_relief(world.xz - vec2<f32>(e, 0.0), depth)) / (2.0 * e);
+                let gz = (snow_relief(world.xz + vec2<f32>(0.0, e), depth)
+                    - snow_relief(world.xz - vec2<f32>(0.0, e), depth)) / (2.0 * e);
+                let fine = normalize(geo_n - vec3<f32>(gx, 0.0, gz) * hermite(90.0, 30.0, view_dist));
+                n = normalize(mix(n, fine, snow_k));
+            } else if (snow_k > 0.001) {
+                n = normalize(mix(n, geo_n, snow_k));
+            }
         }
     }
     if (params.trail.w > 0.5 && params.trail_b.x > 1.0) {

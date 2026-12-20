@@ -30,6 +30,12 @@ coluna** assado no swap atómico do LOD.
   A câmara que ancora o streaming é a de JANELA (a de editor, quando existe):
   câmaras offscreen (bakes de impostores, render-to-texture) não contam nem
   forçam re-LOD quando nascem ou morrem.
+- `sculpt` (`TerrainSculptPlugin`, entra com o `TerrainFeaturesPlugin`) —
+  escultura volumétrica viva: `VoxelEditQueue` → camada viva do
+  `VoxelField` (cavar/encher esferas e cápsulas), `VoxelEditLog` para o save,
+  `PendingSculptRestore`/`SculptRestoreGate`, mensagem `TerrainSculpted` e
+  `TerrainRuntime::raycast`. Conceitos `voxel_ops`/raycast/persistence do
+  `voxel-framework` 0.14.0 (`tests/sculpt_contracts.rs`).
 - `TerrainRuntime` — registry de gameplay: `sample`/`sample_mesh_surface`/
   `surface_below`, `in_water`/`on_road`, água (`WaterBody`), estradas
   (`RoadPath`), splat blend de 13 camadas (`splat` + `layer_material`

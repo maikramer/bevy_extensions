@@ -252,7 +252,13 @@ fn collect_convex_points_obstacle(
         return;
     }
 
-    let slice_y = ref_wy.clamp(min_y + 1e-3, max_y - 1e-3);
+    // Um obstáculo plano (caixa de meia-altura ~0, convexo achatado) tem
+    // `max_y - min_y < 2 mm` e o `clamp` com `min > max` entrava em pânico.
+    let slice_y = if max_y - min_y > 2e-3 {
+        ref_wy.clamp(min_y + 1e-3, max_y - 1e-3)
+    } else {
+        0.5 * (min_y + max_y)
+    };
     let mut xz_pts = Vec::new();
 
     if min_y < slice_y && max_y > slice_y && pts.len() <= 48 {
@@ -495,5 +501,22 @@ pub fn collect_voxel_water_obstacles(
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_obstacle_does_not_panic() {
+        let pts = [
+            Vec3::new(-1.0, 0.5, -1.0),
+            Vec3::new(1.0, 0.5, -1.0),
+            Vec3::new(1.0, 0.5, 1.0),
+            Vec3::new(-1.0, 0.5, 1.0),
+        ];
+        let mut out = Vec::new();
+        collect_convex_points_obstacle(&pts, 0.0, 1.0, 0.4, &mut out);
     }
 }

@@ -58,6 +58,7 @@ pub mod plugin;
 pub mod profiling;
 pub mod roads;
 pub mod runtime;
+pub mod sculpt;
 pub mod settings;
 pub mod shore_rocks;
 pub mod spec;
@@ -94,6 +95,10 @@ pub use plugin::{
 };
 pub use profiling::{Group, timed};
 pub use roads::{RoadNetworkSpec, RoadPath, RoadProfile, RoadSpec, SegmentSpec, WaySpec};
+pub use sculpt::{
+    PendingSculptRestore, SculptOp, SculptRestoreGate, TerrainSculptPlugin, TerrainSculpted,
+    VoxelEdit, VoxelEditLog, VoxelEditQueue,
+};
 pub use runtime::{PendingTerrain, TerrainCollect, TerrainFeaturesPlugin, TerrainRuntime};
 pub use settings::{
     MAX_RENDER_DISTANCE_M, MIN_RENDER_DISTANCE_M, TerrainStreamingSettings, TerrainViewerAnchor,

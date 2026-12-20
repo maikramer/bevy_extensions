@@ -33,7 +33,10 @@ pub enum ChunkClass {
 pub const DEFAULT_CELL_SIZE: f32 = 64.0;
 
 /// Uniform XZ bucket grid over the mods of a [`super::field::VoxelField`].
-#[derive(Debug)]
+///
+/// `Clone` so a live edit can copy-on-write the index (a few thousand small
+/// `Vec`s) instead of rebuilding it from every authored mod.
+#[derive(Debug, Clone)]
 pub struct ModIndex {
     /// Bucketed mod indices, row-major `[z * cols + x]`.
     cells: Vec<Vec<u32>>,
@@ -134,6 +137,73 @@ impl ModIndex {
             }
         }
         index
+    }
+
+    /// Appends mod `idx` (which must be `mod_bounds().len()`, i.e. the next
+    /// index) with bounds `b`, keeping every bucket sorted ascending.
+    ///
+    /// This is the live-edit path: the authored world is indexed once by
+    /// [`Self::build`], and each sculpt stroke afterwards only touches the
+    /// buckets its own bounds cover. A mod-less index allocates its grid here,
+    /// at the cell size [`Self::build`] would have picked for few mods.
+    pub fn insert(&mut self, idx: u32, b: Bounds3) {
+        debug_assert_eq!(idx as usize, self.mod_bounds.len(), "insert out of order");
+        if self.cols == 0 {
+            let world_size = (-2.0 * self.origin_x).max(self.cell_size);
+            let span = (world_size / self.cell_size).ceil().max(1.0) as usize;
+            self.cells = vec![Vec::new(); span * span];
+            self.cols = span;
+            self.rows = span;
+        }
+        self.bounds = self.bounds.union(b);
+        self.mod_bounds.push(b);
+        let (x0, z0) = self.cell_of(b.min.x, b.min.z);
+        let (x1, z1) = self.cell_of(b.max.x, b.max.z);
+        for cz in z0..=z1 {
+            for cx in x0..=x1 {
+                self.cells[cz * self.cols + cx].push(idx);
+            }
+        }
+    }
+
+    /// Drops every mod with index `>= len` (the live layer), keeping the
+    /// buckets and bounds of the ones below exact.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.mod_bounds.len() {
+            return;
+        }
+        self.mod_bounds.truncate(len);
+        for cell in &mut self.cells {
+            // Buckets are ascending, so the dropped tail is a suffix.
+            let keep = cell.partition_point(|&i| (i as usize) < len);
+            cell.truncate(keep);
+        }
+        self.bounds = self
+            .mod_bounds
+            .iter()
+            .fold(Bounds3::empty(), |acc, b| acc.union(*b));
+    }
+
+    /// Largest bucket among those `bounds` covers in XZ (0 for none).
+    pub fn max_bucket_len_in(&self, bounds: &Bounds3) -> usize {
+        if self.cols == 0 {
+            return 0;
+        }
+        let (x0, z0) = self.cell_of(bounds.min.x, bounds.min.z);
+        let (x1, z1) = self.cell_of(bounds.max.x, bounds.max.z);
+        let mut most = 0;
+        for cz in z0..=z1 {
+            for cx in x0..=x1 {
+                most = most.max(self.cells[cz * self.cols + cx].len());
+            }
+        }
+        most
+    }
+
+    /// Number of mods currently in the bucket that covers this column (the
+    /// cost of one density sample there).
+    pub fn candidate_count_at(&self, x: f32, z: f32) -> usize {
+        self.candidates_at(x, z).len()
     }
 
     /// An index with no mods — the fast path for a world that authored none.

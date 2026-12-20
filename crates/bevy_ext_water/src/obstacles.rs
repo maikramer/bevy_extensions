@@ -99,7 +99,8 @@ impl WaterObstacle {
             aabb_min: a.min(b) - Vec2::splat(r),
             aabb_max: a.max(b) + Vec2::splat(r),
             center,
-            radius: span.clamp(r, MAX_OBSTACLE_RADIUS_M),
+            // `clamp(r, MAX)` entrava em pânico com um raio acima do tecto.
+            radius: span.max(r).min(MAX_OBSTACLE_RADIUS_M),
         }
     }
 

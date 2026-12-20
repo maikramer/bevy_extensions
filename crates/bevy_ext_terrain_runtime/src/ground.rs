@@ -190,6 +190,29 @@ impl PerennialSnow {
         self.zones.iter().all(|z| z.polygon.len() < 3 || z.depth_m <= 0.0)
     }
 
+    /// `true` se o retângulo XZ `[min, max]` pode conter neve perene (com folga
+    /// para o jitter de borda de 16 m).
+    #[must_use]
+    pub fn intersects_rect(&self, min: Vec2, max: Vec2) -> bool {
+        const MARGIN: f32 = 24.0;
+        self.zones.iter().any(|z| {
+            if z.polygon.len() < 3 || z.depth_m <= 0.0 {
+                return false;
+            }
+            let mut zmin = Vec2::splat(f32::INFINITY);
+            let mut zmax = Vec2::splat(f32::NEG_INFINITY);
+            for p in &z.polygon {
+                let v = Vec2::new(p[0], p[1]);
+                zmin = zmin.min(v);
+                zmax = zmax.max(v);
+            }
+            max.x >= zmin.x - MARGIN
+                && min.x <= zmax.x + MARGIN
+                && max.y >= zmin.y - MARGIN
+                && min.y <= zmax.y + MARGIN
+        })
+    }
+
     #[must_use]
     pub fn depth_at(&self, xz: Vec2, height_m: f32) -> f32 {
         self.zones
@@ -686,11 +709,25 @@ pub fn simulate_snow(
     }
     let focus = focus.map(|f| f.xz).unwrap_or(Vec2::ZERO);
     let has_perennial = !state.perennial.is_empty();
-    if seed.is_none() && climate.snowfall_mm_h <= 0.0 && !state.has_snow() && !has_perennial {
-        // Zero continua zero ao mover a janela. As alturas e os abrigos
-        // da nova posição só são necessários quando voltar a nevar.
-        let origin = snap_origin(focus);
-        if !state.placed || origin != state.origin {
+    let next_origin = snap_origin(focus);
+    let win_span = SNOW_CELLS as f32 * SNOW_CELL_M;
+    let perennial_in_window = has_perennial
+        && state
+            .perennial
+            .intersects_rect(next_origin, next_origin + Vec2::splat(win_span));
+    // A serra continua a precisar do shader e das consultas fora da janela.
+    // Só a neve acumulada localmente exige integrar as 256×256 células aqui.
+    if seed.is_none()
+        && (climate.snowfall_mm_h <= 0.0 || climate.snow_zone_only)
+        && state.reference == 0.0
+        && !state.has_local_snow
+        && !perennial_in_window
+    {
+        // Zero continua zero ao mover a janela fora da zona de neve perene.
+        // As alturas e os abrigos só são necessários quando voltar a nevar ou
+        // entrar na serra gelada.
+        let origin = next_origin;
+        if !state.placed || origin != state.origin || perennial_changed {
             state.origin = origin;
             state.placed = true;
             state.heights_ready = false;
@@ -772,18 +809,52 @@ pub fn simulate_snow(
             perennial,
             ..
         } = &mut *state;
-        if perennial.is_empty() {
+        if !perennial_in_window {
             baseline.fill(0.0);
             perennial_mask.fill(0.0);
         } else {
+            // Pré-calcula os semiplanos uma única vez fora do loop 256×256.
+            let prepared: Vec<([Vec4; 6], u32, &PerennialSnowZone)> = perennial
+                .zones
+                .iter()
+                .filter_map(|z| {
+                    let (planes, count) = z.half_planes();
+                    (count >= 3 && z.depth_m > 0.0).then_some((planes, count, z))
+                })
+                .collect();
             for z in 0..SNOW_CELLS {
                 let wz = origin.y + (z as f32 + 0.5) * SNOW_CELL_M;
                 for x in 0..SNOW_CELLS {
                     let i = z * SNOW_CELLS + x;
                     let wx = origin.x + (x as f32 + 0.5) * SNOW_CELL_M;
                     let xz = Vec2::new(wx, wz);
-                    perennial_mask[i] = perennial.mask_at(xz);
-                    baseline[i] = perennial.depth_at(xz, heights[i]) * slope_retention[i];
+                    let h = heights[i];
+                    let mut mask = 0.0f32;
+                    let mut depth = 0.0f32;
+                    for (planes, count, zone) in &prepared {
+                        let m = edge_mask_from_planes(planes, *count, zone.edge_feather_m, xz);
+                        if m > mask {
+                            mask = m;
+                        }
+                        if m > 0.0 {
+                            let d = perennial_depth_from_planes(
+                                planes,
+                                *count,
+                                zone.depth_m,
+                                zone.min_depth_m,
+                                zone.edge_feather_m,
+                                zone.min_height_m,
+                                zone.full_height_m,
+                                xz,
+                                h,
+                            );
+                            if d > depth {
+                                depth = d;
+                            }
+                        }
+                    }
+                    perennial_mask[i] = mask;
+                    baseline[i] = depth * slope_retention[i];
                 }
             }
         }
@@ -810,11 +881,12 @@ pub fn simulate_snow(
     state.pending_dt += climate.game_dt.clamp(0.0, 120.0);
     let now = real.elapsed_secs();
     let due = now - state.last_step >= 1.0 / STEP_HZ;
-    let has_pack = state.reference > 1e-5 || state.depth.iter().any(|d| *d > 1e-5);
     let working = due
         && state.pending_dt > 0.0
         && state.heights_ready
-        && (climate.snowfall_mm_h > 0.0 || has_pack);
+        && (climate.snowfall_mm_h > 0.0
+            || state.reference > 1e-5
+            || state.depth.iter().any(|d| *d > 1e-5));
     if working {
         let dt = state.pending_dt.min(240.0);
         state.pending_dt = 0.0;
@@ -1674,7 +1746,7 @@ mod tests {
     #[test]
     fn shifting_the_window_keeps_the_overlapping_pack() {
         let mut src = vec![0.0; 9];
-        src[0 * 3 + 1] = 0.4;
+        src[1] = 0.4; // linha 0, coluna 1
         let out = shift_grid(&src, 3, 1, 0);
         assert!((out[0] - 0.4).abs() < 1e-6);
         assert_eq!(out[1], 0.0);
@@ -1787,6 +1859,14 @@ mod tests {
                 snow_zone_only: true,
             })
             .add_systems(Update, simulate_snow);
+        // Fora da serra, o shader e a consulta de altitude continuam a
+        // ver a zona distante sem preparar a grelha local.
+        app.world_mut().resource_mut::<SnowFocus>().xz = Vec2::splat(500.0);
+        app.update();
+        let valley = app.world().resource::<SnowState>();
+        assert!(valley.draws() && !valley.heights_ready);
+        assert!(valley.depth_at_3d(Vec3::new(0.0, 120.0, -200.0)) >= 0.39);
+        app.world_mut().resource_mut::<SnowFocus>().xz = Vec2::new(0.0, -80.0);
         app.update();
         let state = app.world().resource::<SnowState>();
         assert!(state.draws());

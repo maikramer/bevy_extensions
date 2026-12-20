@@ -45,6 +45,19 @@ pub struct TerrainChunk {
     pub built_edit_rev: u64,
 }
 
+/// Revisão das edições vivas que uma coluna tem de igualar para estar em dia:
+/// overlay de alturas ([`super::delta::DeltaGrid`]) + camada de escultura do
+/// [`super::voxel::VoxelField`]. Ambas só sobem, portanto a soma também.
+pub fn edit_revision(runtime: &TerrainRuntime) -> u64 {
+    runtime
+        .deltas
+        .revision()
+        .wrapping_add(runtime.voxel.live_revision())
+}
+
+/// Folga (m) à volta da coluna para um traço de escultura a re-meshar.
+const SCULPT_SEAM_PAD: f32 = 4.0;
+
 /// Per-terrain tracking state for the LOD plugin.
 #[derive(Resource, Debug, Default, Reflect)]
 #[type_path = "viber::terrain::plugin"]
@@ -84,6 +97,9 @@ pub struct ChunkLodState {
     /// Revisão do overlay de edições vista no último passe — mudar força o
     /// passe mesmo com a câmara parada (uma cratera não move a câmara).
     last_edit_rev: u64,
+    /// Revisão da camada de escultura viva do `VoxelField` vista na última
+    /// seleção: só os traços posteriores decidem que colunas re-meshar.
+    last_voxel_rev: u64,
     /// Live chunk index by grid coords (despawn removes the entry).
     chunks: HashMap<UVec2, Entity>,
 }
@@ -447,11 +463,16 @@ pub struct ColumnBuild {
 }
 
 impl ColumnBuild {
-    fn new(target: u8, neighbours: [u8; 4], deltas: &Arc<super::delta::DeltaGrid>) -> Self {
+    fn new(
+        target: u8,
+        neighbours: [u8; 4],
+        deltas: &Arc<super::delta::DeltaGrid>,
+        edit_rev: u64,
+    ) -> Self {
         Self {
             target,
             neighbours,
-            edit_rev: deltas.revision(),
+            edit_rev,
             deltas: Arc::clone(deltas),
             remaining: None,
             staged: Vec::new(),
@@ -590,7 +611,7 @@ fn update_voxel_columns(
             .next()
             .map(|t| Vec2::new(t.translation().x, t.translation().z))
     });
-    let edit_rev = runtime.deltas.revision();
+    let edit_rev = edit_revision(&runtime);
     let render_distance = settings.effective_render_distance(&runtime.spec);
     let refine_override = settings.refine_mods;
 
@@ -891,7 +912,7 @@ fn update_voxel_columns(
                 let task_deltas = Arc::clone(&runtime.deltas);
                 let task_voxel = Arc::clone(&runtime.voxel);
                 let task_cliff = cliff_arc.clone();
-                let task_rev = task_deltas.revision();
+                let task_rev = edit_revision(&runtime);
                 let task = pool.spawn(async move {
                     super::voxel::spawn::build_column_payload(
                         &task_spec,
@@ -997,7 +1018,7 @@ fn update_voxel_columns(
                     state.chunks.insert(coords, id);
                     id
                 };
-                new_build.insert(ColumnBuild::new(lod, nkey, &runtime.deltas))
+                new_build.insert(ColumnBuild::new(lod, nkey, &runtime.deltas, edit_revision(&runtime)))
             }
         };
         let in_collision_band = spec.collision_resolution > 0
@@ -1163,8 +1184,11 @@ fn select_columns(
     state.last_render_distance = Some(render_distance);
     state.last_refine = refine_override;
     state.needs_selection = false;
-    let edit_rev = runtime.deltas.revision();
+    let edit_rev = edit_revision(&runtime);
     state.last_edit_rev = edit_rev;
+    // Caixa (XZ) dos traços de escultura desde a última seleção.
+    let voxel_changed = runtime.voxel.live_changed_since(state.last_voxel_rev);
+    state.last_voxel_rev = runtime.voxel.live_revision();
     state.chunks.clear();
     state.in_flight.clear();
     for (e, c, _, task, _) in columns.iter() {
@@ -1263,8 +1287,13 @@ fn select_columns(
             let half = edge * 0.5;
             let cx = -runtime.spec.world_size * 0.5 + chunk.coords.x as f32 * edge + half;
             let cz = -runtime.spec.world_size * 0.5 + chunk.coords.y as f32 * edge + half;
+            // O mesher amostra ~1,5 células para lá da coluna (normais e
+            // costura): um traço encostado à borda também a re-mesha.
+            let pad = half + SCULPT_SEAM_PAD;
             edit_bounds.is_some_and(|(min, max)| {
                 cx + half >= min.x && cx - half <= max.x && cz + half >= min.y && cz - half <= max.y
+            }) || voxel_changed.is_some_and(|b| {
+                cx + pad >= b.min.x && cx - pad <= b.max.x && cz + pad >= b.min.z && cz - pad <= b.max.z
             })
         };
         let stale = chunk.lod != chunk.built_lod
@@ -1293,7 +1322,7 @@ fn select_columns(
                 for e in b.staged.drain(..) {
                     commands.entity(e).despawn();
                 }
-                **b = ColumnBuild::new(chunk.lod, nkey, &runtime.deltas);
+                **b = ColumnBuild::new(chunk.lod, nkey, &runtime.deltas, edit_rev);
             }
             Some(b) => job.rebuild_after_publish = b.edit_rev != edit_rev && overlaps_edit(),
             None if stale => job.request = ColumnRequest::Rebuild(entity),

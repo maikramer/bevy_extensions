@@ -1622,7 +1622,7 @@ fn smooth_rims<'a>(
     let mut pos: BTreeMap<(i64, i64), Vec2> = BTreeMap::new();
     let mut adj: BTreeMap<(i64, i64), Vec<Vec2>> = BTreeMap::new();
     let mut pinned: BTreeMap<(i64, i64), bool> = BTreeMap::new();
-    let mut mark = |p: Vec2, on_curve: bool, pinned: &mut BTreeMap<(i64, i64), bool>| {
+    let mark = |p: Vec2, on_curve: bool, pinned: &mut BTreeMap<(i64, i64), bool>| {
         pinned.insert(
             (
                 (p.x * RIM_SNAP).round() as i64,
@@ -2959,7 +2959,7 @@ mod tests {
         for colour in [[0.6, 0.6, 0.6], [0.4, 0.3, 0.2]] {
             let at_seam = of(colour)
                 .into_iter()
-                .filter(|(x, z, a)| (*z - 4.0).abs() < 0.05 && *a > 0.999)
+                .filter(|(_x, z, a)| (*z - 4.0).abs() < 0.05 && *a > 0.999)
                 .count();
             assert!(at_seam > 0, "a costura tem de ser opaca dos dois lados");
         }

@@ -210,16 +210,23 @@ pub fn sync_water_materials(
 
     let w_handles = waves.as_ref().map(|w| (&w.wave_tex, &w.domain_tex, &w.obstacle_tex));
     let near = |a: Vec4, b: Vec4| (a - b).abs().max_element() <= 1e-5;
+    // Sol, céu, chuva e vento derivam do relógio e mudam um pouco em TODOS os
+    // frames: a 1e-5 o material ficava sujo sempre, e o Bevy re-marcava o
+    // `Mesh3d` de cada malha de água (re-extração + AABB recalculado pelos
+    // vértices; ~138 malhas por frame na vila a 2026-12-06). 2e-3 (0,1° de
+    // sol, 0,5/255 de cor) não se vê e deixa o material quieto entre saltos.
+    // A janela das ondas e a queda seguem exactas: desalinhadas, vêem-se.
+    let close = |a: Vec4, b: Vec4| (a - b).abs().max_element() <= 2e-3;
 
     let mut dirty_ids: Vec<AssetId<WaterMaterial>> = Vec::new();
     for (id, mat) in materials.iter() {
         let p = &mat.extension.params;
         let params_same = near(p.fall_volume, fall_volume) && near(p.wave_window, wave_window)
-            && near(p.sun_dir_day, target_sun_dir_day)
-            && near(p.sun_color_glint, target_sun_color_glint)
-            && near(p.sky_zenith_rain, target_sky_zenith_rain)
+            && close(p.sun_dir_day, target_sun_dir_day)
+            && close(p.sun_color_glint, target_sun_color_glint)
+            && close(p.sky_zenith_rain, target_sky_zenith_rain)
             && near(p.sky_horizon_time, target_sky_horizon_time)
-            && near(p.wind_params, target_wind_params);
+            && close(p.wind_params, target_wind_params);
         let tex_same = w_handles.is_none_or(|(wt, dt, ot)| {
             mat.extension.wave_tex == *wt
                 && mat.extension.domain_tex == *dt

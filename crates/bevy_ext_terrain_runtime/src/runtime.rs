@@ -868,6 +868,8 @@ impl bevy::app::Plugin for TerrainFeaturesPlugin {
             // Fila das edições vivas (Lua/bridge → overlay). Vive fora do
             // `TerrainRuntime` para o sistema aplicador ter o seu `ResMut`.
             .init_resource::<super::delta::TerrainEditQueue>()
+            // Escultura volumétrica viva (cavar/encher no `VoxelField`).
+            .add_plugins(super::sculpt::TerrainSculptPlugin)
             .add_systems(
                 // PreUpdate: as edições entram ANTES do passe de LOD do
                 // `TerrainPlugin` (Update), portanto o rebuild da coluna
@@ -1024,24 +1026,41 @@ fn claim_bridge_discs(bridge: &super::voxel::BridgeSpec, out: &mut Vec<super::vo
     }
 }
 
-/// Exclusive startup: PendingTerrain → grid → carve → entities → registries.
-pub fn bootstrap(world: &mut World) {
-    let Some(pending) = world.remove_resource::<PendingTerrain>() else {
-        return;
-    };
-    let Some(spec) = pending.terrain.clone() else {
-        return;
-    };
+/// CPU-only part of one bootstrap. A host can prepare this off the window
+/// thread and hand it to the matching Startup / SceneLoad as a one-shot resource.
+#[derive(Resource)]
+pub struct PreparedTerrain {
+    lap: BootLap,
+    asset_roots: Vec<PathBuf>,
+    spec: TerrainSpec,
+    grid: BrushGrid,
+    result: FeatureResult,
+    cliff_mask: crate::cliffs::CliffMask,
+    paint: Arc<crate::paint::PaintGrid>,
+    splat: Option<PreparedSplat>,
+    voxel: VoxelField,
+    paving: Option<Vec<(usize, super::mesh::ChunkMeshData)>>,
+}
 
+struct PreparedSplat {
+    map: SplatMap,
+    params: SplatParams,
+    planes: [Image; 4],
+}
+
+pub fn prepare_terrain(
+    pending: &PendingTerrain,
+    assets: Option<&crate::host::TerrainWorldAssets>,
+    static_world: bool,
+    has_asset_server: bool,
+) -> anyhow::Result<Option<PreparedTerrain>> {
+    let Some(mut spec) = pending.terrain.clone() else {
+        return Ok(None);
+    };
     let mut lap = BootLap::start();
-
-    // 1. Height grid. As roots extra vêm do config.yaml do jogo (apps mínimas
-    // de teste correm sem ele — a pasta do mundo continua a ser a base).
-    let asset_roots = match world.get_resource::<crate::host::TerrainWorldAssets>() {
-        Some(config) => config.asset_roots(pending.base_dir.as_deref().unwrap_or(Path::new("."))),
-        None => Vec::new(),
-    };
-    let mut spec = spec.clone();
+    let asset_roots = assets
+        .map(|a| a.asset_roots(pending.base_dir.as_deref().unwrap_or(Path::new("."))))
+        .unwrap_or_default();
     // 0. Runtime knob `VIBER_RENDER_DISTANCE` (GPU de 6 GB rebenta com o
     // render-distance=950 do simple-rpg): encolhe o raio de streaming sem
     // editar o XML. O analyze nunca corre o bootstrap — lê o valor autorado.
@@ -1049,9 +1068,6 @@ pub fn bootstrap(world: &mut World) {
     // Mundo ESTÁTICO (`<world static="true">`): o heightmap pré-gerado é final — nada o
     // carva, afia ou substitui por relevo procedural. As features só resolvem os dados de
     // runtime (água, estradas, pads) sobre uma cópia.
-    let static_world = world
-        .get_resource::<crate::host::StaticWorld>()
-        .is_some_and(|mode| mode.0);
     let mut heightmap_file: Option<PathBuf> = None;
     let map = match &spec.heightmap {
         Some(path) => match load_heightmap(pending.base_dir.as_deref(), &asset_roots, path) {
@@ -1088,18 +1104,16 @@ pub fn bootstrap(world: &mut World) {
             }
             Err(error) => {
                 if static_world {
-                    error!(
+                    anyhow::bail!(
                         "mundo estático: heightmap `{path}` indisponível ({error:#}) — sem terreno"
                     );
-                    return;
                 }
                 warn!("heightmap `{path}` unavailable ({error:#}); using the procedural field");
                 HeightMapU16::procedural(&spec, spec.resolution.max(1) as usize)
             }
         },
         None if static_world => {
-            error!("mundo estático: o <Terrain> não declara `heightmap` — sem terreno");
-            return;
+            anyhow::bail!("mundo estático: o <Terrain> não declara `heightmap` — sem terreno");
         }
         None => HeightMapU16::procedural(&spec, spec.resolution.max(1) as usize),
     };
@@ -1111,8 +1125,7 @@ pub fn bootstrap(world: &mut World) {
     ) {
         Ok(grid) => grid,
         Err(error) => {
-            error!("terrain grid rejected its heightmap: {error:#}");
-            return;
+            anyhow::bail!("terrain grid rejected its heightmap: {error:#}");
         }
     };
 
@@ -1297,39 +1310,6 @@ pub fn bootstrap(world: &mut World) {
     }
 
     lap.mark("waterfalls");
-    // 3. Entities. Assets are removed/reinserted to avoid aliasing `&mut World`
-    //    (same pattern as `spawn::startup`).
-    let mut meshes = world
-        .remove_resource::<Assets<Mesh>>()
-        .expect("Assets<Mesh> exists before startup systems run");
-    let mut materials = world
-        .remove_resource::<Assets<StandardMaterial>>()
-        .expect("Assets<StandardMaterial> exists before startup systems run");
-    // O MaterialPlugin (que registra o asset) só existe no `run` com render —
-    // os testes headless correm o bootstrap sem ele, pelo que o slot da água
-    // pode não existir (e então não há material para ninguém).
-    let mut water_materials = world
-        .remove_resource::<Assets<WaterMaterial>>()
-        .unwrap_or_default();
-    let mut chunk_materials = world
-        .remove_resource::<Assets<TerrainChunkMaterial>>()
-        .unwrap_or_default();
-    let mut images = world.remove_resource::<Assets<Image>>().unwrap_or_default();
-    let asset_server = world.get_resource::<AssetServer>().cloned();
-
-    let mut watched: Vec<WatchedTexture> = Vec::new();
-
-    // Terrain layer blend (`layers="…"`): per-chunk materials (4 pool
-    // textures + 1 splat plane each). Without the render plugins (headless
-    // tests) the asset slot doesn't exist and the world degrades to the
-    // legacy single-texture path.
-    // Config da pele das paredes (spec do XML) — usada no bake E guardada
-    // para o rebake ao vivo (`viber.debug.ground{...}`).
-    let chunk_config = if spec.layers.is_empty() {
-        None
-    } else {
-        Some(TerrainChunkConfig::from_terrain_spec(&spec))
-    };
     // A camada de pintura vive ao lado do `.ahgt`; mundos sem ficheiro
     // (procedurais) pintam só em memória. O lado acompanha o heightmap
     // carregado (a pintura endereça as mesmas células).
@@ -1348,9 +1328,9 @@ pub fn bootstrap(world: &mut World) {
     let paint = std::sync::Arc::new(paint);
 
     lap.mark("paint");
-    let layer_map = if spec.layers.is_empty() {
+    let splat = if spec.layers.is_empty() {
         None
-    } else if asset_server.is_none() {
+    } else if !has_asset_server {
         warn!("terrain layers requested but no AssetServer — using the legacy path");
         None
     } else if bevy_ext_core::envs::var_lossy("CHUNK_LAYERS").is_some_and(|v| v == "0") {
@@ -1359,55 +1339,16 @@ pub fn bootstrap(world: &mut World) {
         warn!("terrain `layers` disabled by VIBER_CHUNK_LAYERS=0 — using the legacy tint");
         None
     } else {
-        let config = chunk_config
-            .as_ref()
-            .expect("layers present → config present");
-        Some(spawn_terrain_material(
+        Some(prepare_splat(
             &spec,
             &grid,
             &result,
             &paint,
             &cliff_mask,
             heightmap_file.as_deref(),
-            asset_server.as_ref().expect("checked above"),
-            world,
-            &mut images,
-            &mut chunk_materials,
-            &mut watched,
-            config,
-            &asset_roots,
         ))
     };
-
     lap.mark("splat");
-    // A câmara de janela permite escalonar o primeiro mesh. Uma câmara de
-    // bake offscreen não é uma âncora de streaming.
-    let camera_xz = world
-        .query_filtered::<
-            (
-                &Transform,
-                Option<&Camera>,
-                Option<&bevy::camera::RenderTarget>,
-                Has<crate::host::EditorCamera>,
-            ),
-            With<Camera3d>,
-        >()
-        .iter(world)
-        .filter(|(_, cam, target, editor)| {
-            *editor || bevy_ext_core::camera::is_window_camera(*cam, *target)
-        })
-        .max_by_key(|(_, _, _, editor)| *editor)
-        .map(|(t, ..)| Vec2::new(t.translation.x, t.translation.z));
-
-    let root = world
-        .spawn((
-            Name::new("terrain"),
-            Transform::default(),
-            Visibility::Inherited,
-            // Da cena: morre na troca de cena (`crate::host::SceneEntity`).
-            crate::host::SceneEntity,
-        ))
-        .id();
     // The 3D shape layer. Built AFTER the carve, on purpose: a `<Cave>` takes
     // its height from the terrain, so a tunnel under a road bed has to see the
     // road bed as built, not the terrain as generated.
@@ -1582,6 +1523,170 @@ pub fn bootstrap(world: &mut World) {
     lap.mark("rocks+mods");
     let voxel = VoxelField::new(voxel_mods, spec.world_size, spec.chunk_size);
 
+    let paving = paving_enabled().then(|| crate::paving::paving_meshes(&grid, &result.paving));
+    lap.mark("paving");
+    Ok(Some(PreparedTerrain {
+        lap,
+        asset_roots,
+        spec,
+        grid,
+        result,
+        cliff_mask,
+        paint,
+        splat,
+        voxel,
+        paving,
+    }))
+}
+
+fn prepare_splat(
+    spec: &TerrainSpec,
+    grid: &BrushGrid,
+    result: &FeatureResult,
+    paint: &crate::paint::PaintGrid,
+    cliff: &crate::cliffs::CliffMask,
+    heightmap: Option<&Path>,
+) -> PreparedSplat {
+    let params = SplatParams {
+        shore_width: spec.shore_width,
+        snow_height: spec.tint.snow_height,
+        seed: spec.seed,
+        texel: spec.splat_texel,
+        biomes: spec.biomes.clone(),
+        tuning: super::splat::SplatTuning::default(),
+    };
+    let map = load_or_bake_splat(
+        SplatInputs {
+            grid,
+            water: &result.water,
+            roads: &result.roads,
+            params: &params,
+            cliff: Some(cliff),
+            paint: Some(paint),
+        },
+        result,
+        heightmap,
+    );
+    let planes = super::splat::splat_images(&map);
+    PreparedSplat {
+        map,
+        params,
+        planes,
+    }
+}
+
+/// Only the asset handles, scene entities and runtime registries need the World.
+pub fn bootstrap(world: &mut World) {
+    let prepared = world.remove_resource::<PreparedTerrain>();
+    let Some(pending) = world.remove_resource::<PendingTerrain>() else {
+        return;
+    };
+    let prepared = match prepared {
+        Some(ready) => ready,
+        None => match prepare_terrain(
+            &pending,
+            world.get_resource::<crate::host::TerrainWorldAssets>(),
+            world
+                .get_resource::<crate::host::StaticWorld>()
+                .is_some_and(|mode| mode.0),
+            world.contains_resource::<AssetServer>(),
+        ) {
+            Ok(Some(ready)) => ready,
+            Ok(None) => return,
+            Err(error) => {
+                error!("{error:#}");
+                return;
+            }
+        },
+    };
+    let PreparedTerrain {
+        mut lap,
+        asset_roots,
+        spec,
+        grid,
+        result,
+        cliff_mask,
+        paint,
+        splat,
+        voxel,
+        paving,
+    } = prepared;
+    lap.mark("handoff");
+    // 3. Entities. Assets are removed/reinserted to avoid aliasing `&mut World`
+    //    (same pattern as `spawn::startup`).
+    let mut meshes = world
+        .remove_resource::<Assets<Mesh>>()
+        .expect("Assets<Mesh> exists before startup systems run");
+    let mut materials = world
+        .remove_resource::<Assets<StandardMaterial>>()
+        .expect("Assets<StandardMaterial> exists before startup systems run");
+    // O MaterialPlugin (que registra o asset) só existe no `run` com render —
+    // os testes headless correm o bootstrap sem ele, pelo que o slot da água
+    // pode não existir (e então não há material para ninguém).
+    let mut water_materials = world
+        .remove_resource::<Assets<WaterMaterial>>()
+        .unwrap_or_default();
+    let mut chunk_materials = world
+        .remove_resource::<Assets<TerrainChunkMaterial>>()
+        .unwrap_or_default();
+    let mut images = world.remove_resource::<Assets<Image>>().unwrap_or_default();
+    let asset_server = world.get_resource::<AssetServer>().cloned();
+
+    let mut watched: Vec<WatchedTexture> = Vec::new();
+
+    // Terrain layer blend (`layers="…"`): per-chunk materials (4 pool
+    // textures + 1 splat plane each). Without the render plugins (headless
+    // tests) the asset slot doesn't exist and the world degrades to the
+    // legacy single-texture path.
+    // Config da pele das paredes (spec do XML) — usada no bake E guardada
+    // para o rebake ao vivo (`viber.debug.ground{...}`).
+    let chunk_config = if spec.layers.is_empty() {
+        None
+    } else {
+        Some(TerrainChunkConfig::from_terrain_spec(&spec))
+    };
+    let layer_map = splat.map(|splat| {
+        spawn_terrain_material(
+            &spec,
+            splat,
+            asset_server
+                .as_ref()
+                .expect("layers require an AssetServer"),
+            world,
+            &mut images,
+            &mut chunk_materials,
+            &mut watched,
+            chunk_config
+                .as_ref()
+                .expect("layers present → config present"),
+            &asset_roots,
+        )
+    });
+    // A câmara de janela permite escalonar o primeiro mesh. Uma câmara de
+    // bake offscreen não é uma âncora de streaming.
+    let camera_xz = world
+        .query_filtered::<(
+            &Transform,
+            Option<&Camera>,
+            Option<&bevy::camera::RenderTarget>,
+            Has<crate::host::EditorCamera>,
+        ), With<Camera3d>>()
+        .iter(world)
+        .filter(|(_, cam, target, editor)| {
+            *editor || bevy_ext_core::camera::is_window_camera(*cam, *target)
+        })
+        .max_by_key(|(_, _, _, editor)| *editor)
+        .map(|(t, ..)| Vec2::new(t.translation.x, t.translation.z));
+
+    let root = world
+        .spawn((
+            Name::new("terrain"),
+            Transform::default(),
+            Visibility::Inherited,
+            // Da cena: morre na troca de cena (`crate::host::SceneEntity`).
+            crate::host::SceneEntity,
+        ))
+        .id();
     // Caminho 100% VOLUMÉTRICO: toda a grelha sai do campo voxel por
     // transvoxel, com ladder de LOD por coluna. O heightfield sobrevive só
     // como DADO (termo-base do SDF, carve de água/estradas, máscaras).
@@ -1641,6 +1746,7 @@ pub fn bootstrap(world: &mut World) {
         root,
         &grid,
         &result,
+        paving,
         &asset_roots,
         &mut watched,
     );
@@ -1979,11 +2085,7 @@ fn bind_detail(
 #[allow(clippy::too_many_arguments)]
 fn spawn_terrain_material(
     spec: &TerrainSpec,
-    grid: &BrushGrid,
-    result: &FeatureResult,
-    paint: &crate::paint::PaintGrid,
-    cliff: &crate::cliffs::CliffMask,
-    heightmap: Option<&Path>,
+    splat: PreparedSplat,
     server: &AssetServer,
     world: &mut World,
     images: &mut Assets<Image>,
@@ -2059,27 +2161,12 @@ fn spawn_terrain_material(
         .map(|handle| bind_detail(server, handle, &flat_rough))
         .collect();
 
-    let params = SplatParams {
-        shore_width: spec.shore_width,
-        snow_height: spec.tint.snow_height,
-        seed: spec.seed,
-        texel: spec.splat_texel,
-        biomes: spec.biomes.clone(),
-        tuning: super::splat::SplatTuning::default(),
-    };
-    let map = load_or_bake_splat(
-        SplatInputs {
-            grid,
-            water: &result.water,
-            roads: &result.roads,
-            params: &params,
-            cliff: Some(cliff),
-            paint: Some(paint),
-        },
-        result,
-        heightmap,
-    );
-    let planes = super::splat::splat_images(&map).map(|image| images.add(image));
+    let PreparedSplat {
+        map,
+        params,
+        planes,
+    } = splat;
+    let planes = planes.map(|image| images.add(image));
     let origin = map.origin();
     let side = map.size as f32 * map.texel;
     let pick = |list: &[Handle<Image>], i: usize| list[i].clone();
@@ -2456,21 +2543,29 @@ fn spawn_water(
             ..default()
         });
         for ocean in &features.oceans {
-            let data = ocean.mesh(grid);
-            let underlay = super::ocean::deep_water_underlay(&data);
-            if !underlay.indices.is_empty() {
-                world.spawn((
-                    Name::new("ocean depth"),
-                    Mesh3d(meshes.add(to_bevy_mesh_owned(underlay))),
-                    MeshMaterial3d(sea_background.clone()),
-                    NotShadowCaster,
-                    Transform::default(),
-                    ChildOf(parent),
-                ));
+            // Telhas de 512 m sem triângulos enterrados em terra seca: no
+            // interior do mapa o frustum culling corta 100 % do oceano.
+            for (tile_i, (surf, underlay)) in ocean.mesh_chunks(grid, 1024.0).into_iter().enumerate() {
+                if let Some(underlay) = underlay {
+                    world.spawn((
+                        Name::new(format!("ocean depth {tile_i}")),
+                        Mesh3d(meshes.add(to_bevy_mesh_owned(underlay))),
+                        MeshMaterial3d(sea_background.clone()),
+                        NotShadowCaster,
+                        Transform::default(),
+                        ChildOf(parent),
+                    ));
+                }
+                spawn_water_surface(
+                    world,
+                    meshes,
+                    parent,
+                    &format!("ocean {tile_i}"),
+                    &surf,
+                    None,
+                    &ocean_surface,
+                );
             }
-            spawn_water_surface(
-                world, meshes, parent, "ocean", &data, None, &ocean_surface,
-            );
         }
     }
     // Espuma ambiente: emissores ao longo da linha de água (um a cada
@@ -2694,12 +2789,12 @@ fn spawn_paving(
     materials: &mut Assets<StandardMaterial>,
     asset_server: Option<&AssetServer>,
     parent: Entity,
-    grid: &BrushGrid,
+    surfaces: Vec<(usize, super::mesh::ChunkMeshData)>,
     paving: &crate::paving::PavingGrid,
     asset_roots: &[PathBuf],
     watched: &mut Vec<WatchedTexture>,
 ) {
-    for (gid, data) in crate::paving::paving_meshes(grid, paving) {
+    for (gid, data) in surfaces {
         if data.indices.is_empty() {
             continue;
         }
@@ -2751,6 +2846,7 @@ fn spawn_paving(
             Name::new(format!("paving {gid}")),
             parent,
             watched,
+            false,
         );
     }
 }
@@ -2764,18 +2860,19 @@ fn spawn_roads(
     parent: Entity,
     grid: &BrushGrid,
     result: &FeatureResult,
+    paving: Option<Vec<(usize, super::mesh::ChunkMeshData)>>,
     asset_roots: &[PathBuf],
     watched: &mut Vec<WatchedTexture>,
 ) {
-    let paving_on = paving_enabled();
-    if paving_on {
+    let paving_on = paving.is_some();
+    if let Some(surfaces) = paving {
         spawn_paving(
             world,
             meshes,
             materials,
             asset_server,
             parent,
-            grid,
+            surfaces,
             &result.paving,
             asset_roots,
             watched,
@@ -2794,10 +2891,12 @@ fn spawn_roads(
         if mesh.indices.is_empty() {
             continue;
         }
+        // Cor/rugosidade da estrada (`base-color`/`roughness`; o default é a
+        // pedra que todas as fitas usavam antes).
         let mut material = StandardMaterial {
-            base_color: Color::srgb(0.62, 0.60, 0.56), // stone fallback
+            base_color: Color::srgb(spec.base_color[0], spec.base_color[1], spec.base_color[2]),
             metallic: 0.0,
-            perceptual_roughness: 0.9,
+            perceptual_roughness: spec.roughness,
             alpha_mode: bevy::material::AlphaMode::Blend,
             ..StandardMaterial::default()
         };
@@ -2820,6 +2919,7 @@ fn spawn_roads(
             Name::new(path.name.clone().unwrap_or_else(|| format!("road {i}"))),
             parent,
             watched,
+            spec.texture_along,
         );
     }
 
@@ -2858,6 +2958,7 @@ fn spawn_roads(
             Name::new(format!("junction {i}")),
             parent,
             watched,
+            false,
         );
     }
 
@@ -2896,6 +2997,7 @@ fn spawn_roads(
             ),
             parent,
             watched,
+            false,
         );
     }
 }
@@ -2933,6 +3035,36 @@ fn split_ground_surface(
     (with(core), with(edge))
 }
 
+/// Optional minimum viewing distance in metres for ground overlays.
+/// Insert before terrain creation. Terrain geometry, colliders and navigation
+/// remain independent. Without this resource, surfaces have no range limit.
+#[derive(Resource)]
+pub struct GroundSurfaceDistance(pub f32);
+
+impl GroundSurfaceDistance {
+    fn range(&self, positions: &[[f32; 3]]) -> Option<bevy::camera::visibility::VisibilityRange> {
+        if !(self.0.is_finite() && self.0 > 0.0) || positions.is_empty() {
+            return None;
+        }
+        // Road meshes have world-space vertices and an identity transform.
+        // Measure from the bounds centre and include the enclosing sphere:
+        // the end of a long road must not vanish under the camera. Both
+        // layers share all positions and thus have exactly the same AABB.
+        let mut low = Vec3::MAX;
+        let mut high = Vec3::MIN;
+        for &point in positions {
+            let p = Vec3::from_array(point);
+            low = low.min(p);
+            high = high.max(p);
+        }
+        let reach = self.0 + (high - low).length() * 0.5;
+        Some(bevy::camera::visibility::VisibilityRange {
+            use_aabb: true,
+            ..bevy::camera::visibility::VisibilityRange::abrupt(0.0, reach)
+        })
+    }
+}
+
 /// Spawna uma superfície do chão (fita de estrada, disco de junção, decal)
 /// como borda blended + miolo opaco.
 ///
@@ -2953,11 +3085,19 @@ fn spawn_ground_surface(
     name: Name,
     parent: Entity,
     watched: &mut Vec<WatchedTexture>,
+    uv_along_road: bool,
 ) {
+    let range = world
+        .get_resource::<GroundSurfaceDistance>()
+        .and_then(|distance| distance.range(&data.positions));
     let (core, edge) = split_ground_surface(data);
     let mapped = material.normal_map_texture.is_some();
     let ground_mesh = |data: &super::mesh::ChunkMeshData| {
         let mut mesh = to_bevy_mesh(data);
+        // UV a seguir a estrada: a tangente já não é o eixo X do mundo.
+        if mapped && uv_along_road && mesh.generate_tangents().is_ok() {
+            return mesh;
+        }
         if mapped {
             // Ground UVs are a positive-scale projection of world XZ, even on the cut stones.
             let tangents: Vec<[f32; 4]> = data
@@ -3004,10 +3144,13 @@ fn spawn_ground_surface(
             Mesh3d(meshes.add(ground_mesh(&edge))),
             MeshMaterial3d(handle),
         ));
+        if let Some(range) = &range {
+            root.insert(range.clone());
+        }
     }
     let root = root.id();
     if let Some(core_material) = core_material {
-        world.spawn((
+        let mut core_entity = world.spawn((
             Name::new(core_name),
             Transform::default(),
             Visibility::Inherited,
@@ -3016,6 +3159,9 @@ fn spawn_ground_surface(
             Mesh3d(meshes.add(ground_mesh(&core))),
             MeshMaterial3d(core_material),
         ));
+        if let Some(range) = range {
+            core_entity.insert(range);
+        }
     }
 }
 
@@ -3152,6 +3298,17 @@ fn load_heightmap(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ground_range_includes_the_near_end_of_a_long_road_away_from_origin() {
+        let distance = super::GroundSurfaceDistance(160.0);
+        let points = [[1200.0, 0.0, 10.0], [1800.0, 0.0, 10.0]];
+        let range = distance.range(&points).unwrap();
+        assert!(range.use_aabb);
+        assert_eq!(range.end_margin, 460.0..460.0);
+        assert!(distance.range(&[]).is_none());
+        assert!(super::GroundSurfaceDistance(0.0).range(&points).is_none());
+    }
+
     /// Miolo (alpha 1 nos três vértices) opaco, rampa blended, saias (alpha
     /// 0) fora — e sem cores de vértice tudo é miolo.
     #[test]

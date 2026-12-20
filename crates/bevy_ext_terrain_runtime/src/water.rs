@@ -28,9 +28,9 @@ use super::brush::{
     BrushGrid, BrushMode, BrushRequest, min_effective, smootherstep01, smoothstep01,
 };
 use super::mesh::ChunkMeshData;
-use super::paths::{
-    PathHit, chaikin_smooth, distance_to_path, nearest_on_path, resample, station_lerp,
-};
+use super::paths::{PathHit, chaikin_smooth, nearest_on_path, resample, station_lerp};
+#[cfg(test)]
+use super::paths::distance_to_path;
 use super::roads::ADAPTIVE_FALLOFF_FACTOR;
 
 // Os tipos de consulta e os espelhos CPU das ondas vivem na crate

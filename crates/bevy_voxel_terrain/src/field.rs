@@ -14,6 +14,8 @@
 //!
 //! What changes is that a column can now have more than one surface.
 
+use std::sync::Arc;
+
 use bevy::math::Vec3;
 
 use super::index::{ChunkClass, ModIndex};
@@ -59,17 +61,161 @@ const COLUMN_PAD: f32 = 1.0;
 /// It deliberately does **not** own the [`HeightField`]. `TerrainRuntime` owns
 /// the one `BrushGrid`, and the field borrows it per query, so there is
 /// physically no way for a second height authority to appear.
-#[derive(Debug)]
+///
+/// ## Live layer
+///
+/// The mods passed to [`Self::new`] are the *authored* world. Sculpting at
+/// runtime (digging, filling — the `voxel_ops` concept of `voxel-framework`)
+/// appends further mods behind them with [`Self::with_live`]: a new field that
+/// shares every authored mod by `Arc`, copies the index and inserts only the
+/// new strokes. Live mods are evaluated after the authored ones, so a dig
+/// cuts through a cliff and a fill plugs a cave. Every change bumps
+/// [`Self::live_revision`]; readers holding the old `Arc<VoxelField>` keep a
+/// coherent snapshot, the same contract the height overlay (`DeltaGrid`) has.
+#[derive(Debug, Clone)]
 pub struct VoxelField {
-    mods: Vec<Box<dyn VoxelMod>>,
+    mods: Vec<Arc<dyn VoxelMod>>,
     index: ModIndex,
+    /// Index of the first live mod; `mods.len()` when there is none.
+    live_start: usize,
+    /// Revision of each live mod (ascending), parallel to `mods[live_start..]`.
+    live_revs: Vec<u64>,
+    /// Bumped by every live change (append or reset).
+    live_revision: u64,
+    /// The last [`RESET_HISTORY`] [`Self::without_live`] calls, oldest first:
+    /// `(revision, bounds removed)`. A reader that built before a reset must
+    /// remesh what it removed; with only the last one kept, two resets between
+    /// reads lost the first one's area (stale holes on screen).
+    live_resets: Vec<(u64, Bounds3)>,
+}
+
+/// Resets remembered by [`VoxelField::live_changed_since`]. A reader older than
+/// all of them gets their union plus [`VoxelField::live_bounds`] — correct as
+/// long as the reader is at most this many resets behind, which a per-frame
+/// remesh always is.
+const RESET_HISTORY: usize = 8;
+
+/// Most live mods one field accepts. Each one costs every density sample in
+/// the buckets it covers, so an unbounded log would slowly turn a quarry into
+/// the slowest column of the world. A caller past the cap gets `0` accepted
+/// from [`VoxelField::with_live`] and must coalesce or refuse the stroke.
+pub const MAX_LIVE_MODS: usize = 8192;
+
+/// Most mods (authored + live) one index bucket may hold before
+/// [`VoxelField::with_live`] refuses another stroke there.
+pub const MAX_CANDIDATES_PER_CELL: usize = 384;
+
+/// Result of [`VoxelField::raycast`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RayHit {
+    /// World point on the surface.
+    pub point: Vec3,
+    /// Outward surface normal (field gradient).
+    pub normal: Vec3,
+    /// Distance travelled along the (normalized) ray.
+    pub distance: f32,
 }
 
 impl VoxelField {
     /// Builds a field from authored mods over a world of `world_size` meters.
     pub fn new(mods: Vec<Box<dyn VoxelMod>>, world_size: f32, cell_size: f32) -> Self {
         let index = ModIndex::build(&mods, world_size, cell_size);
-        Self { mods, index }
+        let mods: Vec<Arc<dyn VoxelMod>> = mods.into_iter().map(Arc::from).collect();
+        Self {
+            live_start: mods.len(),
+            mods,
+            index,
+            live_revs: Vec::new(),
+            live_revision: 0,
+            live_resets: Vec::new(),
+        }
+    }
+
+    /// A copy of this field with `strokes` appended to the live layer.
+    ///
+    /// Returns the new field and how many strokes were accepted: a stroke is
+    /// refused (and the rest after it too) once [`MAX_LIVE_MODS`] is reached
+    /// or a bucket it covers already holds [`MAX_CANDIDATES_PER_CELL`] mods.
+    /// The revision only moves when at least one stroke went in.
+    pub fn with_live(
+        &self,
+        strokes: impl IntoIterator<Item = Box<dyn VoxelMod>>,
+    ) -> (Self, usize) {
+        let mut next = self.clone();
+        let mut accepted = 0usize;
+        for stroke in strokes {
+            if next.mods.len() - next.live_start >= MAX_LIVE_MODS {
+                break;
+            }
+            let b = stroke.bounds();
+            if next.index.max_bucket_len_in(&b) >= MAX_CANDIDATES_PER_CELL {
+                break;
+            }
+            if accepted == 0 {
+                next.live_revision = next.live_revision.wrapping_add(1);
+            }
+            let idx = next.mods.len() as u32;
+            next.index.insert(idx, b);
+            next.mods.push(Arc::from(stroke));
+            next.live_revs.push(next.live_revision);
+            accepted += 1;
+        }
+        (next, accepted)
+    }
+
+    /// A copy with the live layer removed: the authored world again (loading
+    /// a save replays its strokes on top of this).
+    pub fn without_live(&self) -> Self {
+        let mut next = self.clone();
+        if next.live_start == next.mods.len() {
+            return next;
+        }
+        let removed = next.live_bounds();
+        next.mods.truncate(next.live_start);
+        next.index.truncate(next.live_start);
+        next.live_revs.clear();
+        next.live_revision = next.live_revision.wrapping_add(1);
+        if next.live_resets.len() >= RESET_HISTORY {
+            next.live_resets.remove(0);
+        }
+        next.live_resets.push((next.live_revision, removed));
+        next
+    }
+
+    /// Revision of the live layer (`0` for a field nobody sculpted).
+    pub fn live_revision(&self) -> u64 {
+        self.live_revision
+    }
+
+    /// The live mods, oldest first.
+    pub fn live_mods(&self) -> &[Arc<dyn VoxelMod>] {
+        &self.mods[self.live_start..]
+    }
+
+    /// Union of the live mods' bounds (empty when there is none).
+    pub fn live_bounds(&self) -> Bounds3 {
+        self.index.mod_bounds_slice()[self.live_start..]
+            .iter()
+            .fold(Bounds3::empty(), |acc, b| acc.union(*b))
+    }
+
+    /// What changed in the live layer after revision `since`: the union of the
+    /// bounds of strokes added later, plus what a reset removed. `None` when
+    /// nothing changed. A reader re-meshes only what intersects this.
+    pub fn live_changed_since(&self, since: u64) -> Option<Bounds3> {
+        if since >= self.live_revision {
+            return None;
+        }
+        let mut out = self
+            .live_resets
+            .iter()
+            .filter(|(rev, _)| since < *rev)
+            .fold(Bounds3::empty(), |acc, (_, b)| acc.union(*b));
+        let first = self.live_revs.partition_point(|&r| r <= since);
+        for b in &self.index.mod_bounds_slice()[self.live_start + first..] {
+            out = out.union(*b);
+        }
+        (out.min.x <= out.max.x).then_some(out)
     }
 
     /// A field with no 3D features: every query falls straight through to the
@@ -83,7 +229,8 @@ impl VoxelField {
         &self.index
     }
 
-    pub fn mods(&self) -> &[Box<dyn VoxelMod>] {
+    /// Every mod, authored first and live after.
+    pub fn mods(&self) -> &[Arc<dyn VoxelMod>] {
         &self.mods
     }
 
@@ -199,6 +346,70 @@ impl VoxelField {
         // normal. A degenerate cell (all-equal samples) falls back to up
         // rather than emitting a zero normal the renderer would choke on.
         Vec3::new(dx, dy, dz).try_normalize().unwrap_or(Vec3::Y)
+    }
+
+    /// First surface hit along a ray, against the **whole** field (heightfield,
+    /// authored mods and the live layer) — the voxel raycast of
+    /// `voxel-framework/src/world/raycast.rs`, on a signed field instead of a
+    /// block grid.
+    ///
+    /// The field is not a metric distance (`p.y − h` over-estimates on a
+    /// slope), so the march never trusts it for more than [`COLUMN_STEP`] —
+    /// the same resolution the mesher and [`Self::column`] see — and refines
+    /// the bracketed crossing by bisection. A ray that starts inside rock hits
+    /// at distance `0` with the gradient as normal. `None` past `max_dist`
+    /// or for a degenerate direction.
+    pub fn raycast(
+        &self,
+        base: &dyn HeightField,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<RayHit> {
+        let dir = dir.try_normalize()?;
+        if !origin.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
+            return None;
+        }
+        let mut d0 = self.density(base, origin);
+        if d0 < 0.0 {
+            return Some(RayHit {
+                point: origin,
+                normal: self.gradient(base, origin, COLUMN_STEP * 0.5),
+                distance: 0.0,
+            });
+        }
+        let mut t0 = 0.0_f32;
+        while t0 < max_dist {
+            // Far from everything the field is a safe lower bound only up to
+            // the step cap; a thin wall cannot be skipped below it.
+            let step = (d0 * 0.5).clamp(0.05, COLUMN_STEP);
+            let t1 = (t0 + step).min(max_dist);
+            let d1 = self.density(base, origin + dir * t1);
+            if d1 < 0.0 {
+                let (mut lo, mut hi) = (t0, t1);
+                for _ in 0..REFINE_ITERS {
+                    let mid = (lo + hi) * 0.5;
+                    if self.density(base, origin + dir * mid) < 0.0 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let t = (lo + hi) * 0.5;
+                let point = origin + dir * t;
+                return Some(RayHit {
+                    point,
+                    normal: self.gradient(base, point, COLUMN_STEP * 0.5),
+                    distance: t,
+                });
+            }
+            if t1 >= max_dist {
+                break;
+            }
+            t0 = t1;
+            d0 = d1;
+        }
+        None
     }
 
     /// The vertical window a column march has to cover here, along with the

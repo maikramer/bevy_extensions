@@ -91,6 +91,86 @@ pub const RIBBON_NOISE_AMP: f32 = 0.28;
 /// Wobble da largura (fração da meia-largura).
 pub const RIBBON_WOBBLE: f32 = 0.08;
 
+/// Laterais interiores da fita, em fração da meia-largura (`u = lat / hw`).
+/// Densas à volta dos sulcos (±0,42) e do centro: é aí que a cor e a normal
+/// mudam. As que caem fora do miolo opaco (feather largo) encostam-se à
+/// borda do miolo — degeneram em triângulos nulos, a ordem não muda.
+pub const RIBBON_INTERIOR_U: [f32; 9] = [-0.6, -0.42, -0.26, -0.12, 0.0, 0.12, 0.26, 0.42, 0.6];
+/// Vértices por estação da fita: `[skirtL, edgeL, coreL, interior…, coreR,
+/// edgeR, skirtR]`.
+pub const RIBBON_STRIDE: usize = 6 + RIBBON_INTERIOR_U.len();
+/// Abaixo desta meia-largura (m) a fita é um carreiro a pé: um só trilho
+/// gasto ao centro em vez de dois sulcos de roda.
+pub const RIBBON_CART_MIN_HALF: f32 = 1.5;
+/// Elevação do desgaste sobre [`RIBBON_LIFT`] fora dos sulcos (m). Os sulcos
+/// descem daqui até `RIBBON_LIFT` (o terreno nunca fura) e a lomba sobe até
+/// [`RIBBON_WEAR_MAX_LIFT`] (o disco de junção, a [`JUNCTION_LIFT`], ganha
+/// sempre com folga).
+pub const RIBBON_WEAR_BASE: f32 = 0.015;
+/// Teto do relevo do desgaste sobre [`RIBBON_LIFT`] (m).
+pub const RIBBON_WEAR_MAX_LIFT: f32 = 0.02;
+/// Profundidade *sombreada* de um sulco (m). A geometria só desce
+/// [`RIBBON_WEAR_BASE`]; a normal inclina-se como se o sulco tivesse isto —
+/// lê-se ao sol rasante sem abrir a fita contra o terreno.
+pub const RIBBON_RUT_SHADE_DEPTH: f32 = 0.07;
+
+/// Desgaste de uma fita de terra num ponto.
+#[derive(Debug, Clone, Copy)]
+struct RibbonWear {
+    /// Multiplica a cor da textura (vertex colour).
+    tint: [f32; 3],
+    /// Relevo geométrico sobre `RIBBON_LIFT` (m).
+    lift: f32,
+    /// Relevo sombreado (m) — só entra na normal.
+    shade: f32,
+}
+
+/// Perfil de desgaste à lateral `lat` (m, + à direita) e arco `s` (m),
+/// determinístico por `seed`. Estrada de carro (`hw ≥ RIBBON_CART_MIN_HALF`):
+/// dois sulcos de roda escuros e intermitentes, lomba ao centro que
+/// esverdeia aos troços, bermas de pó mais claras. Carreiro: um trilho gasto
+/// ao centro. Ambos com manchas largas ao longo do caminho — a fita uniforme
+/// lia-se como uma faixa pintada no chão.
+fn ribbon_wear(lat: f32, hw: f32, s: f32, seed: u32) -> RibbonWear {
+    let hw = hw.max(0.05);
+    let u = lat / hw;
+    let bell = |x: f32, mu: f32, sigma: f32| (-((x - mu) / sigma).powi(2)).exp();
+    let ramp = |lo: f32, hi: f32, x: f32| smootherstep01((x - lo) / (hi - lo));
+    let mut tint = [1.0 + 0.07 * organic_noise(seed.wrapping_add(0x4d1), s * 0.07); 3];
+    let mut mul = |c: [f32; 3], w: f32| {
+        for (t, c) in tint.iter_mut().zip(c) {
+            *t *= 1.0 + (c - 1.0) * w;
+        }
+    };
+    mul([1.10, 1.07, 1.02], ramp(0.5, 0.95, u.abs()) * 0.7);
+    let profile = if hw >= RIBBON_CART_MIN_HALF {
+        // Cada roda com a sua intermitência: dois sulcos em lockstep liam-se
+        // como outra faixa pintada.
+        let strength = |k: u32| {
+            (0.55
+                + 0.45 * organic_noise(seed.wrapping_add(k), s * 0.045)
+                + 0.2 * organic_noise(seed.wrapping_add(k + 0x11), s * 0.21))
+                .clamp(0.15, 1.0)
+        };
+        let rut = bell(u, -0.42, 0.13) * strength(0x1a1) + bell(u, 0.42, 0.13) * strength(0x2b2);
+        // Erva intermitente (só tinta) sobre uma lomba contínua (relevo).
+        let grass = ramp(-0.1, 0.5, organic_noise(seed.wrapping_add(0x3c3), s * 0.03));
+        mul([0.68, 0.65, 0.61], rut);
+        mul([0.86, 1.06, 0.72], bell(u, 0.0, 0.18) * grass * 0.9);
+        -rut + 0.35 * bell(u, 0.0, 0.3)
+    } else {
+        let worn = bell(u, 0.0, 0.32)
+            * (0.6 + 0.4 * organic_noise(seed.wrapping_add(0x5e5), s * 0.06)).clamp(0.2, 1.0);
+        mul([0.82, 0.79, 0.75], worn);
+        -0.5 * worn
+    };
+    RibbonWear {
+        tint,
+        lift: (RIBBON_WEAR_BASE * (1.0 + profile)).clamp(0.0, RIBBON_WEAR_MAX_LIFT),
+        shade: RIBBON_RUT_SHADE_DEPTH * profile,
+    }
+}
+
 /// Cap on the miter scale at a corner (`ROAD_MITER_LIMIT`). Sem o
 /// limite um hairpin atirava a borda externa ao infinito; 3 mantém junções
 /// de 90° quase quadradas.
@@ -169,6 +249,11 @@ pub struct RoadSpec {
     pub texture: Option<String>,
     /// Meters of road length per texture tile.
     pub texture_scale: f32,
+    /// `texture-align="road"`: the ribbon UV follows the road (U across,
+    /// V along the arc) instead of world XZ, so a directional texture runs
+    /// with the road. The junction disc stays world-mapped — the seam hides
+    /// in the disc's feather.
+    pub texture_along: bool,
     /// Tint under the texture. Only read by grid paving today: the ribbon
     /// draws with a fixed stone fallback so it stays identical to the shipped
     /// roads.
@@ -211,6 +296,7 @@ impl Default for RoadSpec {
             viaduct_clearance: 0.0,
             texture: None,
             texture_scale: 6.0,
+            texture_along: false,
             base_color: [0.62, 0.60, 0.56],
             roughness: 0.9,
             edge_noise: 0.0,
@@ -223,7 +309,7 @@ impl Default for RoadSpec {
 
 /// Flare annotation (network-internal): widened near junction ways.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub(crate) struct Flare {
+pub struct Flare {
     crossings: Vec<(Vec2, f32)>,
 }
 
@@ -583,6 +669,7 @@ impl RoadNetworkSpec {
                     closed: false,
                     texture: self.texture.clone(),
                     texture_scale: self.texture_scale,
+                    texture_along: false,
                     base_color: self.base_color,
                     roughness: self.roughness,
                     edge_noise: self.edge_noise,
@@ -1490,10 +1577,13 @@ pub fn road_ribbon_mesh(
     // the grass. Deterministic: same seed family as `refine_organic`.
     let feather_seed =
         (stations[0].x.to_bits() ^ stations[0].y.to_bits()).wrapping_add(0x2f13) & 0xFFFF;
-    // Seis vértices por estação: [skirtL, edgeL, coreL, coreR, edgeR,
-    // skirtR]. O deck (edge/core) mantém o feather da referência; as saias
-    // descem RIBBON_SKIRT_DEPTH a partir das bordas e ficam a alpha 0 (ver
-    // `alphas` abaixo) — o que desenha é só o deck.
+    // `RIBBON_STRIDE` vértices por estação: [skirtL, edgeL, coreL,
+    // interior…, coreR, edgeR, skirtR]. O deck (edge/core) mantém o feather
+    // da referência; as saias descem RIBBON_SKIRT_DEPTH a partir das bordas e
+    // ficam a alpha 0 — o que desenha é só o deck. O interior leva o
+    // desgaste (`ribbon_wear`).
+    let wear_seed = feather_seed.wrapping_add(0x9e1);
+    let mut arc = 0.0_f32;
     for (i, st) in stations.iter().enumerate() {
         let seg_normal = |d: Vec2| Vec2::new(-d.y, d.x);
         let in_n = if i > 0 {
@@ -1539,7 +1629,18 @@ pub fn road_ribbon_mesh(
         let core_l = (outer_l + fl.clamp(0.05, feather_cap)).min(-0.02);
         let core_r = (outer_r - fr.clamp(0.05, feather_cap)).max(0.02);
 
-        let laterals = [outer_l, outer_l, core_l, core_r, outer_r, outer_r];
+        // Laterais: [skirtL, edgeL, coreL, interior…, coreR, edgeR, skirtR].
+        // O interior encosta-se ao miolo opaco (clamp monótono: a ordem fica).
+        let mut laterals = [0.0_f32; RIBBON_STRIDE];
+        laterals[0] = outer_l;
+        laterals[1] = outer_l;
+        laterals[2] = core_l;
+        for (j, u) in RIBBON_INTERIOR_U.iter().enumerate() {
+            laterals[3 + j] = (u * hw).clamp(core_l, core_r);
+        }
+        laterals[RIBBON_STRIDE - 3] = core_r;
+        laterals[RIBBON_STRIDE - 2] = outer_r;
+        laterals[RIBBON_STRIDE - 1] = outer_r;
         // As saias laterais NÃO se desenham (alpha 0). Não há corte para
         // tapar: a borda externa do deck já desvanece a alpha 0, e a
         // cortina era pior que o problema — partilha a lateral do anel
@@ -1551,7 +1652,13 @@ pub fn road_ribbon_mesh(
         // longo da berma (bug reportado). No tabuleiro de ponte a saia nunca
         // chegou a existir — o ramo `deck aqui em baixo` ignora `lift`, por
         // isso os dois anéis coincidem em Y e o quad é degenerado.
-        let alphas = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+        let alpha_at = |k: usize| {
+            if k <= 1 || k >= RIBBON_STRIDE - 2 {
+                0.0
+            } else {
+                1.0
+            }
+        };
         // Vão suspenso: a cota vem do perfil autoriado (tabuleiro), não do
         // terreno lá em baixo.
         let on_deck = path.bridge || (has_surface && decks.get(i).copied().unwrap_or(false));
@@ -1560,48 +1667,77 @@ pub fn road_ribbon_mesh(
         } else {
             path.deck_y.unwrap_or(0.0)
         };
+        if i > 0 {
+            arc += st.distance(stations[i - 1]);
+        }
+        let perp3 = bevy::math::Vec3::new(perp.x, 0.0, perp.y);
         for (k, lat) in laterals.iter().enumerate() {
             let p = *st + perp * (*lat * miter);
-            let lift = if k == 0 || k == 5 {
-                RIBBON_SKIRT_DEPTH
-            } else {
-                0.0
-            };
+            let skirt = k == 0 || k == RIBBON_STRIDE - 1;
+            // Desgaste (sulcos/lomba/bermas) só em chão de terra: o
+            // tabuleiro de ponte/viaduto fica liso e sem tinta.
+            let wear = (!on_deck && !skirt).then(|| ribbon_wear(*lat, hw, arc, wear_seed));
             let y = if on_deck {
                 deck_y + RIBBON_LIFT
             } else {
-                grid.sample(p.x, p.y) + RIBBON_LIFT - lift
+                let lift = if skirt { -RIBBON_SKIRT_DEPTH } else { 0.0 };
+                grid.sample(p.x, p.y) + RIBBON_LIFT + lift + wear.map_or(0.0, |w| w.lift)
             };
             mesh.positions.push([p.x, y, p.y]);
             mesh.normals.push(if on_deck {
                 [0.0, 1.0, 0.0]
             } else {
-                grid.sample_normal(p.x, p.y, grid.texel()).to_array()
+                let ground = grid.sample_normal(p.x, p.y, grid.texel());
+                match wear {
+                    Some(_) => {
+                        // Inclina a normal pelo declive lateral do relevo
+                        // *sombreado* (diferença central, em metros de mundo
+                        // — o miter estica a lateral).
+                        let d = 0.08 * hw;
+                        let slope = (ribbon_wear(*lat + d, hw, arc, wear_seed).shade
+                            - ribbon_wear(*lat - d, hw, arc, wear_seed).shade)
+                            / (2.0 * d * miter);
+                        (ground - perp3 * slope).normalize_or(ground).to_array()
+                    }
+                    None => ground.to_array(),
+                }
             });
             // UV world-space (posição / scale): a textura fica FIXA no
             // mundo — a praça (decal Plane) partilha a mesma fórmula e o
             // mesmo divisor, por isso o cobblestone bate na junção e nas
             // margens.
-            mesh.uvs.push([p.x / scale, p.y / scale]);
-            mesh.colors.push([1.0, 1.0, 1.0, alphas[k]]);
+            mesh.uvs.push(if spec.texture_along {
+                [*lat * miter / scale, arc / scale]
+            } else {
+                [p.x / scale, p.y / scale]
+            });
+            let tint = wear.map_or([1.0; 3], |w| w.tint);
+            mesh.colors.push([tint[0], tint[1], tint[2], alpha_at(k)]);
         }
     }
-    // Deck quads: 3 por segmento (edge/core) usando o stride de 6; depois os
-    // quads de saia (skirtL↔edgeL e edgeR↔skirtR), opacos de lado.
-    let stride = 6_usize;
+    // Deck quads: `RIBBON_STRIDE − 3` por segmento (edgeL→edgeR); depois os
+    // quads de saia (skirtL↔edgeL e edgeR↔skirtR), a alpha 0.
+    let stride = RIBBON_STRIDE;
+    let (edge_r, skirt_r) = ((stride - 2) as u32, (stride - 1) as u32);
     for i in 0..(n - 1) {
         let a = (i * stride) as u32;
         let b = ((i + 1) * stride) as u32;
-        for k in 1..4_u32 {
+        for k in 1..edge_r {
             mesh.indices
                 .extend_from_slice(&[a + k, a + k + 1, b + k, a + k + 1, b + k + 1, b + k]);
         }
         // saia esquerda: verts 0 (skirt) ↔ 1 (edge)
         mesh.indices
             .extend_from_slice(&[a, b, b + 1, a, b + 1, a + 1]);
-        // saia direita: verts 4 (edge) ↔ 5 (skirt)
-        mesh.indices
-            .extend_from_slice(&[a + 4, b + 4, b + 5, a + 4, b + 5, a + 5]);
+        // saia direita: edgeR ↔ skirtR
+        mesh.indices.extend_from_slice(&[
+            a + edge_r,
+            b + edge_r,
+            b + skirt_r,
+            a + edge_r,
+            b + skirt_r,
+            a + skirt_r,
+        ]);
     }
 
     // Pilares dos vãos suspensos: colunas quadradas (4 lados, topo enfiado
@@ -2315,11 +2451,11 @@ mod tests {
             carve_road(&mut g, &spec, 0, &RoadGuards::default()).expect("road")
         };
         let mesh = road_ribbon_mesh(&grid, &path, &spec, &[], 0);
-        // Stride 6: [skirtL, edgeL, coreL, coreR, edgeR, skirtR]. The feather
+        // Stride RIBBON_STRIDE: [skirtL, edgeL, coreL, …, edgeR, skirtR]. The feather
         // width on the left is |coreL - edgeL| in XZ.
         let widths: Vec<f32> = mesh
             .positions
-            .chunks(6)
+            .chunks(RIBBON_STRIDE)
             .map(|c| {
                 let e = Vec2::new(c[1][0], c[1][2]);
                 let k = Vec2::new(c[2][0], c[2][2]);
@@ -2334,6 +2470,101 @@ mod tests {
         );
     }
 
+    fn straight_path(half: f32, deck: bool) -> RoadPath {
+        RoadPath {
+            name: None,
+            profile: RoadProfile::Artery,
+            bridge: false,
+            deck_y: None,
+            stations: vec![Vec2::new(20.0, 64.0), Vec2::new(110.0, 64.0)],
+            half_width: vec![half, half],
+            surface: vec![16.0, 16.0],
+            deck: vec![deck, deck],
+            bounds: (Vec2::new(18.0, 60.0), Vec2::new(112.0, 68.0)),
+        }
+    }
+
+    fn luma(c: &[f32; 4]) -> f32 {
+        (c[0] + c[1] + c[2]) / 3.0
+    }
+
+    /// Estrada de carro: os vértices dos sulcos (u = ±0,42) são, em média,
+    /// mais escuros e mais baixos do que a lomba (u = 0) e as bermas.
+    #[test]
+    fn test_cart_road_has_dark_sunken_ruts() {
+        let grid = flat_grid();
+        let spec = RoadSpec {
+            edge_feather: 0.5,
+            ..road_spec()
+        };
+        let mesh = road_ribbon_mesh(&grid, &straight_path(2.0, false), &spec, &[], 0);
+        let rut_k = 3 + RIBBON_INTERIOR_U.iter().position(|u| *u == -0.42).unwrap();
+        let mid_k = 3 + RIBBON_INTERIOR_U.iter().position(|u| *u == 0.0).unwrap();
+        let (mut rut_l, mut mid_l, mut rut_y, mut mid_y) = (0.0, 0.0, 0.0, 0.0);
+        let stations = mesh.colors.len() / RIBBON_STRIDE;
+        for s in 0..stations {
+            rut_l += luma(&mesh.colors[s * RIBBON_STRIDE + rut_k]);
+            mid_l += luma(&mesh.colors[s * RIBBON_STRIDE + mid_k]);
+            rut_y += mesh.positions[s * RIBBON_STRIDE + rut_k][1];
+            mid_y += mesh.positions[s * RIBBON_STRIDE + mid_k][1];
+        }
+        assert!(rut_l < mid_l * 0.92, "sulcos escuros: {rut_l} vs {mid_l}");
+        assert!(rut_y < mid_y, "sulcos abaixo da lomba");
+        // Sombreado: a normal da parede do sulco inclina-se para o lado.
+        let tilted = mesh
+            .normals
+            .chunks(RIBBON_STRIDE)
+            .any(|c| c[rut_k - 1][2].abs() > 0.05);
+        assert!(tilted, "a parede do sulco inclina a normal");
+    }
+
+    /// Relevo do desgaste entre `RIBBON_LIFT` e o teto: nunca abaixo do
+    /// terreno, nunca acima do disco de junção.
+    #[test]
+    fn test_ribbon_wear_stays_between_lift_and_junction() {
+        const { assert!(RIBBON_LIFT + RIBBON_WEAR_MAX_LIFT < JUNCTION_LIFT) };
+        let grid = flat_grid();
+        for half in [0.8, 2.0, 3.5] {
+            let mesh = road_ribbon_mesh(&grid, &straight_path(half, false), &road_spec(), &[], 0);
+            for (i, p) in mesh.positions.iter().enumerate() {
+                if matches!(i % RIBBON_STRIDE, 0) || i % RIBBON_STRIDE == RIBBON_STRIDE - 1 {
+                    continue;
+                }
+                let above = p[1] - grid.sample(p[0], p[2]);
+                assert!(
+                    (RIBBON_LIFT - 1e-4..=RIBBON_LIFT + RIBBON_WEAR_MAX_LIFT + 1e-4)
+                        .contains(&above),
+                    "hw {half}, vértice {i}: {above} acima do chão"
+                );
+            }
+        }
+    }
+
+    /// Carreiro (meia-largura < `RIBBON_CART_MIN_HALF`): o centro é o mais
+    /// gasto, sem sulcos de roda dos lados.
+    #[test]
+    fn test_footpath_wears_the_centre() {
+        let grid = flat_grid();
+        let mesh = road_ribbon_mesh(&grid, &straight_path(1.0, false), &road_spec(), &[], 0);
+        let mid_k = 3 + RIBBON_INTERIOR_U.iter().position(|u| *u == 0.0).unwrap();
+        let side_k = 3 + RIBBON_INTERIOR_U.iter().position(|u| *u == 0.42).unwrap();
+        let sum = |k: usize| -> f32 {
+            mesh.colors.chunks(RIBBON_STRIDE).map(|c| luma(&c[k])).sum()
+        };
+        assert!(sum(mid_k) < sum(side_k), "centro mais gasto que o lado");
+    }
+
+    /// O tabuleiro de ponte/viaduto não leva desgaste: liso e sem tinta.
+    #[test]
+    fn test_deck_has_no_wear() {
+        let grid = flat_grid();
+        let mesh = road_ribbon_mesh(&grid, &straight_path(2.0, true), &road_spec(), &[], 0);
+        let ribbon = mesh.colors.len() - mesh.colors.len() % RIBBON_STRIDE;
+        for c in &mesh.colors[..ribbon] {
+            assert_eq!([c[0], c[1], c[2]], [1.0, 1.0, 1.0]);
+        }
+    }
+
     /// REGRESSÃO "risco na berma": a saia lateral partilha a lateral do anel
     /// externo (alpha 0) e o seu topo fica `RIBBON_LIFT` acima do chão, por
     /// isso uma saia OPACA desenhava uma linha contínua ao longo da borda da
@@ -2346,19 +2577,19 @@ mod tests {
             let mut g = grid.clone();
             carve_road(&mut g, &spec, 0, &RoadGuards::default()).expect("road")
         };
-        // Stride 6: [skirtL, edgeL, coreL, coreR, edgeR, skirtR].
+        // Stride RIBBON_STRIDE: [skirtL, edgeL, coreL, …, coreR, edgeR, skirtR].
         let mut bridge_path = path.clone();
         bridge_path.bridge = true;
         bridge_path.deck_y = Some(6.0);
         for (label, p) in [("chão", &path), ("ponte", &bridge_path)] {
             let mesh = road_ribbon_mesh(&grid, p, &spec, &[], 0);
-            for (i, c) in mesh.colors.chunks(6).enumerate() {
+            for (i, c) in mesh.colors.chunks(RIBBON_STRIDE).enumerate() {
                 assert!(
-                    c[0][3].abs() < 1e-6 && c[5][3].abs() < 1e-6,
+                    c[0][3].abs() < 1e-6 && c[RIBBON_STRIDE - 1][3].abs() < 1e-6,
                     "{label}, estação {i}: saia tem de ser transparente, \
                      got L={} R={}",
                     c[0][3],
-                    c[5][3]
+                    c[RIBBON_STRIDE - 1][3]
                 );
             }
             // O núcleo continua opaco e a borda continua a desvanecer.
@@ -2793,8 +3024,8 @@ mod tests {
         assert_eq!(mesh.positions, again.positions, "noise determinístico");
         // Refine orgânico: 10 m com passo ≤ 2.5 m → ≥ 4 estações refinadas
         // (2 de entrada), 6 vértices cada (deck 4 + saias 2).
-        assert!(mesh.positions.len() >= 4 * 6, "refine subdividiu");
-        assert_eq!(mesh.positions.len() % 6, 0);
+        assert!(mesh.positions.len() >= 4 * RIBBON_STRIDE, "refine subdividiu");
+        assert_eq!(mesh.positions.len() % RIBBON_STRIDE, 0);
     }
 
     #[test]
@@ -2822,15 +3053,15 @@ mod tests {
         };
         let spec = road_spec();
         let mesh = road_ribbon_mesh(&grid, &path, &spec, &[], 0);
-        assert_eq!(mesh.positions.len() % 6, 0, "6 verts por estação");
-        let stations = mesh.positions.len() / 6;
+        assert_eq!(mesh.positions.len() % RIBBON_STRIDE, 0, "RIBBON_STRIDE verts por estação");
+        let stations = mesh.positions.len() / RIBBON_STRIDE;
         assert!(stations >= 20, "subdivisão refiniu a L: {stations}");
         for s in 0..stations {
             // deck: [skirtL, edgeL, coreL, coreR, edgeR, skirtR] — a largura
             // nominal mede-se edge↔edge (1↔4; os skirts repetem a lateral
             // descendo)
-            let left = bevy::math::Vec3::from_array(mesh.positions[s * 6 + 1]);
-            let right = bevy::math::Vec3::from_array(mesh.positions[s * 6 + 4]);
+            let left = bevy::math::Vec3::from_array(mesh.positions[s * RIBBON_STRIDE + 1]);
+            let right = bevy::math::Vec3::from_array(mesh.positions[s * RIBBON_STRIDE + RIBBON_STRIDE - 2]);
             let width = left.distance(right);
             assert!(
                 (3.4..=5.2).contains(&width),
@@ -2846,10 +3077,10 @@ mod tests {
         let guards = RoadGuards::default();
         let path = carve_road(&mut grid, &spec, 0, &guards).expect("road");
         let mesh = road_ribbon_mesh(&grid, &path, &spec, &[], 0);
-        assert_eq!(mesh.positions.len() % 6, 0, "deck 4 + saias 2");
-        // 18 índices de deck + 12 de saias por segmento.
-        let refined = mesh.positions.len() / 6;
-        assert_eq!(mesh.indices.len(), (refined - 1) * 30);
+        assert_eq!(mesh.positions.len() % RIBBON_STRIDE, 0, "deck + saias 2");
+        // (STRIDE − 3) quads de deck + 2 de saia por segmento.
+        let refined = mesh.positions.len() / RIBBON_STRIDE;
+        assert_eq!(mesh.indices.len(), (refined - 1) * ((RIBBON_STRIDE - 3) * 6 + 12));
         // Ribbon sits just above the bed (vértice 1 = edgeL; o 0 é o skirt
         // que desce RIBBON_SKIRT_DEPTH).
         let first = &mesh.positions[1];
@@ -3064,7 +3295,7 @@ mod tests {
         let mesh = road_ribbon_mesh(&grid, &path, &spec, &[], 0);
         assert!(!mesh.positions.is_empty());
         // Vértices de ribbon (a cota do deck, 16 + RIBBON_LIFT): o refine
-        // subdividiu 60 m em passos ≤ 2,5 m → ≥ 24 estações × 6 verts. Os
+        // subdividiu 60 m em passos ≤ 2,5 m → ≥ 24 estações × RIBBON_STRIDE verts. Os
         // pilares ficam a outras cotas (topo entalado a 16 − TUCK), por isso
         // a contagem exata de vértices de ribbon é a contagem no deck.
         let deck_verts = mesh
@@ -3073,10 +3304,10 @@ mod tests {
             .filter(|p| (p[1] - (16.0 + RIBBON_LIFT)).abs() < 1e-4)
             .count();
         assert!(
-            deck_verts >= 24 * 6 && deck_verts % 6 == 0,
+            deck_verts >= 24 * RIBBON_STRIDE && deck_verts % RIBBON_STRIDE == 0,
             "ribbon subdivided on the deck: {deck_verts}"
         );
-        // Pilares: vértices fora da ribbon (a ribbon é múltiplo de 6; cada
+        // Pilares: vértices fora da ribbon (a ribbon é múltiplo de RIBBON_STRIDE; cada
         // pilar anexa 16 vértices = 4 lados × 4). As bases descem bem abaixo
         // do tabuleiro.
         let pylon_verts = mesh.positions.len() - deck_verts;
